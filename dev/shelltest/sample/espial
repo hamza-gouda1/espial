@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# Fake `espial` for dev/shelltest/run.sh: supports --json, --cached, --all, --live, hide, show, config.
+import json
+import sys
+import time
+
+N = int(time.time())
+args = sys.argv[1:]
+
+if args[:1] in (["hide"], ["show"]):
+    print(f"{'Hidden' if args[0] == 'hide' else 'Shown'}: {args[1] if len(args) > 1 else ''}")
+    sys.exit(0)
+
+if args[:1] == ["config"]:
+    print(json.dumps({"interval_secs": 300, "antigravity_pools": ["Gemini"]}))
+    sys.exit(0)
+
+include_hidden = "--all" in args or "-a" in args
+
+def w(name, left, reset_in, mins, group=None, detail=None):
+    return {
+        "group": group,
+        "name": name,
+        "used_pct": 100 - left,
+        "left_pct": left,
+        "resets_at": N + reset_in if reset_in else None,
+        "window_mins": mins,
+        "detail": detail,
+    }
+
+def acc(id, provider, label, windows, **kw):
+    a = {
+        "id": id,
+        "provider": provider,
+        "label": label,
+        "shared": False,
+        "hidden": False,
+        "in_app": False,
+        "plan": "plus",
+        "blocked": None,
+        "updated_at": N - 60,
+        "offline": None,
+        "error": None,
+        "perks": [],
+        "windows": windows,
+    }
+    a.update(kw)
+    heads = [x["left_pct"] for x in windows if x["name"] in ("5h", "week")]
+    a["headroom"] = min(heads) if heads else None
+    return a
+
+accounts = [
+    acc("codex-a", "codex", "Codex A", [w("5h", 83, 8040, 300), w("week", 61, 360000, 10080)], in_app=True),
+    acc("codex-b", "codex", "Codex B", [w("5h", 4, 2220, 300), w("week", 40, 200000, 10080)],
+        perks=[{"kind": "reset", "label": "Free limit reset", "count": 1, "expires_at": N + 6 * 3600, "usable": True,
+                "note": "Resets your 5-hour and weekly Codex limits"}]),
+    acc("antigravity-1", "antigravity", "Antigravity Work", [w("5h", 51, 15600, 300), w("week", 41, 590000, 10080)],
+        plan="pro", shared=True, in_app=True),
+    acc("antigravity-2", "antigravity", "Antigravity Personal", [w("5h", 100, None, 300, detail="refilled since it was last seen"),
+        w("week", 72, 300000, 10080)], plan="pro", shared=True, offline="not the account open in Antigravity",
+        updated_at=N - 3 * 3600),
+    acc("claude-main", "claude", "Claude Main", [w("5h", 100, None, 300), w("week", 0, 20400, 10080),
+        w("week opus", 64, 250000, None)], plan="pro", blocked="limit reached",
+        perks=[{"kind": "credits", "label": "Extra usage on", "count": None, "expires_at": None, "usable": True,
+                "note": "3.20 of 20.00 USD used this month"}]),
+    acc("zai-main", "zai", "Z.ai Main", [w("5h", 100, None, 300), w("week", 58, 432000, 10080),
+        w("tools/mo", 62, 1500000, None, detail="38/100 calls")], plan="lite", hidden=True),
+]
+
+hidden_count = sum(1 for a in accounts if a["hidden"])
+visible = accounts if include_hidden else [a for a in accounts if not a["hidden"]]
+print(json.dumps({
+    "generated_at": N,
+    "hidden_count": hidden_count,
+    "config": {"interval_secs": 300, "antigravity_pools": ["Gemini"]},
+    "accounts": visible,
+}))

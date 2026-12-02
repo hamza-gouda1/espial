@@ -1,0 +1,42 @@
+#!/bin/bash
+# Screenshot the Espial extension in a hidden GNOME Shell (no window, own settings database),
+# so the real desktop is never touched. Usage: dev/shelltest/run.sh OUT_DIR [FAKE_BIN_DIR] [EXPAND_REGEX]
+#   FAKE_BIN_DIR: a folder with a fake `espial` that prints sample JSON (else the real data is used)
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+out="$(mkdir -p "${1:?output folder}" && cd "$1" && pwd)"
+fake="${2:-}"
+expand="${3:-}"
+data="$out/data"
+rm -rf "${data:?}"
+mkdir -p "$data/gnome-shell/extensions"
+cp -r "$here/../../gnome-extension/espial@hamza-gouda" "$here/espial-test@local" "$data/gnome-shell/extensions/"
+glib-compile-schemas --strict "$data/gnome-shell/extensions/espial@hamza-gouda/schemas"
+# Optional: your shell theme (ESPIAL_TEST_THEME=Bordeaux), through the user-theme extension.
+theme="${ESPIAL_TEST_THEME:-}"
+ut="user-theme@gnome-shell-extensions.gcampax.github.com"
+if [ -n "$theme" ] && [ -d "$HOME/.local/share/gnome-shell/extensions/$ut" ]; then
+    cp -r "$HOME/.local/share/gnome-shell/extensions/$ut" "$data/gnome-shell/extensions/"
+    exts="['espial@hamza-gouda', 'espial-test@local', '$ut']"
+else
+    exts="['espial@hamza-gouda', 'espial-test@local']"
+fi
+ln -s "$HOME/.local/share/espial" "$data/espial" 2>/dev/null || true
+db_name="espialtest_$$"
+echo "user-db:${db_name}" > "$out/profile"
+rm -f "$out"/*.png
+path="$PATH"
+[ -n "$fake" ] && path="$(cd "$fake" && pwd):$PATH"
+inner='
+timeout -k 3 10 gsettings set org.gnome.shell enabled-extensions "$ESPIAL_TEST_EXTS"
+[ -n "$ESPIAL_TEST_THEME" ] && timeout -k 3 10 gsettings set org.gnome.shell.extensions.user-theme name "$ESPIAL_TEST_THEME"
+[ -n "$ESPIAL_TEST_THEME" ] && timeout -k 3 10 gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+timeout -k 3 10 gsettings set org.gnome.shell disable-user-extensions false
+timeout -k 3 10 gsettings set org.gnome.shell welcome-dialog-last-shown-version "999"
+timeout -k 5 30 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no-x11 > "$ESPIAL_TEST_OUT/shell.log" 2>&1
+'
+timeout -k 5 75 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
+    ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" bash -c "$inner" > "$out/outer.log" 2>&1
+rm -f "$HOME/.config/dconf/${db_name}"
+grep -E "ESPIAL-TEST|JS ERROR|JS WARNING" "$out/shell.log" | cut -c1-600
+ls "$out"/*.png 2>/dev/null
