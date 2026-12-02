@@ -1,0 +1,545 @@
+/* Espial GNOME Shell Extension Stylesheet
+   Uses St-supported CSS properties only. Light/dark contrast is driven by
+   .esp-dark / .esp-light classes toggled on the menu container. */
+
+/* ---- Top Bar ---- */
+.esp-panel {
+  spacing: 6px;
+}
+
+.esp-panel-items {
+  spacing: 11px;
+  padding-left: 2px;
+}
+
+.esp-panel-item {
+  spacing: 5px;
+}
+
+.esp-panel-nums {
+  spacing: 1px;
+}
+
+.esp-panel-sep {
+  padding: 0 1px;
+  opacity: 0.6;
+}
+
+.esp-panel-name {
+  font-weight: 600;
+}
+
+.esp-panel-pct {
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.esp-panel-muted {
+  opacity: 0.72;
+}
+
+.esp-panel-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+}
+
+.esp-panel-resets {
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  color: #78aeed;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background-color: rgba(120, 174, 237, 0.16);
+}
+
+/* Bright high-contrast colors for the GNOME top bar (always dark panel) */
+.esp-ok { color: #57e389; }
+.esp-warn { color: #ffb84d; }
+.esp-low { color: #ff7b72; }
+.esp-bg-panel-ok { background-color: #57e389; }
+.esp-bg-panel-warn { background-color: #ffb84d; }
+.esp-bg-panel-low { background-color: #ff7b72; }
+
+/* ---- Menu Shell ---- */
+.esp-menu {
+  min-width: 484px;
+}
+
+.esp-head {
+  padding: 10px 14px 8px 14px;
+  spacing: 8px;
+}
+
+.esp-head-left {
+  spacing: 8px;
+}
+
+.esp-head-right {
+  spacing: 6px;
+}
+
+.esp-title {
+  font-weight: 700;
+  font-size: 1.08em;
+}
+
+.esp-scroll {
+  padding: 0;
+}
+
+.esp-body {
+  spacing: 10px;
+  padding: 2px 12px 8px 12px;
+}
+
+.esp-footer-bar {
+  padding: 8px 12px 8px 12px;
+  spacing: 8px;
+}
+
+/* ---- Typography ---- */
+.esp-strong { font-weight: 700; }
+.esp-semi { font-weight: 600; }
+.esp-small { font-size: 0.91em; }
+.esp-tiny { font-size: 0.81em; }
+.esp-caption { font-size: 0.74em; font-weight: 700; letter-spacing: 0.04em; }
+.esp-num { font-size: 0.92em; font-weight: 700; font-feature-settings: "tnum"; }
+
+/* ---- Cards & Dividers ---- */
+.esp-provider-card {
+  border-radius: 12px;
+  padding: 4px 0;
+}
+
+.esp-provider-head {
+  padding: 8px 12px 4px 12px;
+  spacing: 8px;
+}
+
+.esp-account-wrap {
+  padding: 0;
+}
+
+.esp-account {
+  padding: 8px 12px;
+  border-radius: 9px;
+  margin: 2px 4px;
+}
+
+.esp-account-col {
+  spacing: 7px;
+}
+
+.esp-row-top {
+  spacing: 8px;
+}
+
+.esp-chips {
+  spacing: 5px;
+}
+
+.esp-badge {
+  font-size: 0.76em;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+}
+
+.esp-divider {
+  height: 1px;
+  margin: 2px 12px;
+}
+
+/* ---- Status Dots ---- */
+.esp-dot-wrap {
+  width: 14px;
+}
+
+.esp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+}
+
+/* ---- Dual Meters ---- */
+.esp-pool-label {
+  padding-left: 22px;
+  font-size: 0.80em;
+  font-weight: 600;
+}
+
+.esp-meters {
+  padding-left: 22px;
+  spacing: 18px;
+}
+
+.esp-meter {
+  spacing: 4px;
+}
+
+.esp-meter-head {
+  spacing: 6px;
+}
+
+.esp-track {
+  border-radius: 99px;
+}
+
+.esp-fill {
+  border-radius: 99px;
+}
+
+.esp-tick {
+  border-radius: 1px;
+}
+
+/* ---- Banners ---- */
+.esp-banner {
+  border-radius: 10px;
+  padding: 9px 12px;
+  spacing: 5px;
+}
+
+.esp-banner-row {
+  spacing: 8px;
+}
+
+/* ---- Expandable Details Drawer ---- */
+.esp-details {
+  border-radius: 10px;
+  padding: 9px 11px;
+  margin: 2px 10px 8px 30px;
+  spacing: 6px;
+}
+
+.esp-fact {
+  spacing: 8px;
+}
+
+.esp-details-footer {
+  padding-top: 3px;
+  spacing: 8px;
+}
+
+/* ---- Buttons & Controls ---- */
+.esp-icon-btn {
+  padding: 6px;
+  border-radius: 99px;
+}
+
+.esp-pill-btn {
+  font-size: 0.88em;
+  font-weight: 600;
+  padding: 4px 12px;
+  border-radius: 99px;
+}
+
+.esp-small-btn {
+  font-size: 0.80em;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 99px;
+}
+
+.esp-btn-inner {
+  spacing: 5px;
+}
+
+.esp-footer-btn {
+  font-size: 0.90em;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 9px;
+}
+
+.esp-seg-group {
+  spacing: 4px;
+  padding: 3px;
+  border-radius: 9px;
+}
+
+.esp-seg-btn {
+  font-size: 0.82em;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+}
+
+.esp-switch {
+  width: 38px;
+  height: 20px;
+  border-radius: 99px;
+  padding: 2px;
+}
+
+.esp-switch-knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 99px;
+}
+
+.esp-settings-card {
+  border-radius: 12px;
+  padding: 10px 12px;
+  spacing: 8px;
+}
+
+.esp-settings-row {
+  spacing: 8px;
+  padding: 3px 0;
+}
+
+/* ============================================================
+   DARK MODE PALETTE (.esp-dark)
+   ============================================================ */
+.esp-dark .esp-muted { color: rgba(255, 255, 255, 0.66); }
+.esp-dark .esp-subtle { color: rgba(255, 255, 255, 0.46); }
+
+.esp-dark .esp-provider-card,
+.esp-dark .esp-settings-card {
+  background-color: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.esp-dark .esp-account:hover,
+.esp-dark .esp-account:focus {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.esp-dark .esp-divider {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.esp-dark .esp-details {
+  background-color: rgba(0, 0, 0, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.esp-dark .esp-badge {
+  background-color: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.esp-dark .esp-badge-accent {
+  background-color: rgba(120, 174, 237, 0.18);
+  color: #8fc0f7;
+}
+
+.esp-dark .esp-badge-perk {
+  background-color: rgba(120, 174, 237, 0.16);
+  color: #78aeed;
+}
+
+.esp-dark .esp-track { background-color: rgba(255, 255, 255, 0.14); }
+.esp-dark .esp-tick { background-color: rgba(255, 255, 255, 0.85); }
+.esp-dark .esp-bg-ok { background-color: #33d17a; }
+.esp-dark .esp-bg-warn { background-color: #f6d32d; }
+.esp-dark .esp-bg-low { background-color: #ff6b6b; }
+
+.esp-dark .esp-ok-text { color: #57e389; }
+.esp-dark .esp-warn-text { color: #ffb84d; }
+.esp-dark .esp-low-text { color: #ff7b72; }
+.esp-dark .esp-accent-text { color: #78aeed; }
+
+.esp-dark .esp-dot-app { background-color: #78aeed; }
+.esp-dark .esp-dot-ok { background-color: #57e389; }
+.esp-dark .esp-dot-warn { background-color: #ffb84d; }
+.esp-dark .esp-dot-low { background-color: #ff7b72; }
+.esp-dark .esp-dot-offline {
+  background-color: transparent;
+  border: 2px solid rgba(255, 255, 255, 0.48);
+}
+
+.esp-dark .esp-banner-advice {
+  background-color: rgba(255, 184, 77, 0.11);
+  border: 1px solid rgba(255, 184, 77, 0.22);
+  border-left-width: 3px;
+  border-left-color: #ffb84d;
+}
+
+.esp-dark .esp-banner-resets {
+  background-color: rgba(120, 174, 237, 0.11);
+  border: 1px solid rgba(120, 174, 237, 0.22);
+  border-left-width: 3px;
+  border-left-color: #78aeed;
+}
+
+.esp-dark .esp-banner-error {
+  background-color: rgba(255, 107, 107, 0.11);
+  border: 1px solid rgba(255, 107, 107, 0.28);
+  margin: 0 4px;
+}
+
+.esp-dark .esp-icon-btn:hover,
+.esp-dark .esp-icon-btn:focus,
+.esp-dark .esp-footer-btn:hover,
+.esp-dark .esp-footer-btn:focus {
+  background-color: rgba(255, 255, 255, 0.11);
+}
+
+.esp-dark .esp-pill-btn,
+.esp-dark .esp-small-btn {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.90);
+}
+
+.esp-dark .esp-pill-btn:hover,
+.esp-dark .esp-pill-btn:focus,
+.esp-dark .esp-small-btn:hover,
+.esp-dark .esp-small-btn:focus {
+  background-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.esp-dark .esp-footer-btn,
+.esp-dark .esp-icon-btn {
+  color: rgba(255, 255, 255, 0.90);
+}
+
+.esp-dark .esp-seg-group {
+  background-color: rgba(0, 0, 0, 0.25);
+}
+
+.esp-dark .esp-seg-btn-active {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.esp-dark .esp-switch {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+.esp-dark .esp-switch-on {
+  background-color: #3584e4;
+}
+
+.esp-dark .esp-switch-knob {
+  background-color: #ffffff;
+}
+
+/* ============================================================
+   LIGHT MODE PALETTE (.esp-light)
+   ============================================================ */
+.esp-light .esp-muted { color: rgba(0, 0, 0, 0.62); }
+.esp-light .esp-subtle { color: rgba(0, 0, 0, 0.44); }
+
+.esp-light .esp-provider-card,
+.esp-light .esp-settings-card {
+  background-color: rgba(0, 0, 0, 0.035);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+}
+
+.esp-light .esp-account:hover,
+.esp-light .esp-account:focus {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+.esp-light .esp-divider {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+.esp-light .esp-details {
+  background-color: rgba(0, 0, 0, 0.045);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.esp-light .esp-badge {
+  background-color: rgba(0, 0, 0, 0.07);
+  color: rgba(0, 0, 0, 0.72);
+}
+
+.esp-light .esp-badge-accent {
+  background-color: rgba(28, 113, 216, 0.12);
+  color: #1c71d8;
+}
+
+.esp-light .esp-badge-perk {
+  background-color: rgba(28, 113, 216, 0.12);
+  color: #1c71d8;
+}
+
+.esp-light .esp-track { background-color: rgba(0, 0, 0, 0.13); }
+.esp-light .esp-tick { background-color: rgba(0, 0, 0, 0.65); }
+.esp-light .esp-bg-ok { background-color: #26a269; }
+.esp-light .esp-bg-warn { background-color: #e5a50a; }
+.esp-light .esp-bg-low { background-color: #e01b24; }
+
+.esp-light .esp-ok-text { color: #1b7f4b; }
+.esp-light .esp-warn-text { color: #9a5200; }
+.esp-light .esp-low-text { color: #c01c28; }
+.esp-light .esp-accent-text { color: #1c71d8; }
+
+.esp-light .esp-dot-app { background-color: #1c71d8; }
+.esp-light .esp-dot-ok { background-color: #26a269; }
+.esp-light .esp-dot-warn { background-color: #e5a50a; }
+.esp-light .esp-dot-low { background-color: #e01b24; }
+.esp-light .esp-dot-offline {
+  background-color: transparent;
+  border: 2px solid rgba(0, 0, 0, 0.42);
+}
+
+.esp-light .esp-banner-advice {
+  background-color: rgba(229, 165, 10, 0.12);
+  border: 1px solid rgba(229, 165, 10, 0.28);
+  border-left-width: 3px;
+  border-left-color: #e5a50a;
+}
+
+.esp-light .esp-banner-resets {
+  background-color: rgba(28, 113, 216, 0.10);
+  border: 1px solid rgba(28, 113, 216, 0.24);
+  border-left-width: 3px;
+  border-left-color: #1c71d8;
+}
+
+.esp-light .esp-banner-error {
+  background-color: rgba(192, 28, 40, 0.08);
+  border: 1px solid rgba(192, 28, 40, 0.24);
+  margin: 0 4px;
+}
+
+.esp-light .esp-icon-btn:hover,
+.esp-light .esp-icon-btn:focus,
+.esp-light .esp-footer-btn:hover,
+.esp-light .esp-footer-btn:focus {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+.esp-light .esp-pill-btn,
+.esp-light .esp-small-btn {
+  background-color: rgba(0, 0, 0, 0.08);
+  color: rgba(0, 0, 0, 0.86);
+}
+
+.esp-light .esp-pill-btn:hover,
+.esp-light .esp-pill-btn:focus,
+.esp-light .esp-small-btn:hover,
+.esp-light .esp-small-btn:focus {
+  background-color: rgba(0, 0, 0, 0.15);
+  color: #000000;
+}
+
+.esp-light .esp-footer-btn,
+.esp-light .esp-icon-btn {
+  color: rgba(0, 0, 0, 0.86);
+}
+
+.esp-light .esp-seg-group {
+  background-color: rgba(0, 0, 0, 0.07);
+}
+
+.esp-light .esp-seg-btn-active {
+  background-color: rgba(255, 255, 255, 0.92);
+}
+
+.esp-light .esp-switch {
+  background-color: rgba(0, 0, 0, 0.20);
+}
+
+.esp-light .esp-switch-on {
+  background-color: #1c71d8;
+}
+
+.esp-light .esp-switch-knob {
+  background-color: #ffffff;
+}
