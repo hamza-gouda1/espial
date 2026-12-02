@@ -1,3 +1,5 @@
 /target
 gnome-extension/*/schemas/gschemas.compiled
 *.png.tmp
+/dist
+**/__pycache__/

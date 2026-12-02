@@ -671,15 +671,8 @@ fn cmd_daemon(rest: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_service(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &["--install"])?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exec_start = if exe == util::home().join(".local/bin/espial") {
-        "%h/.local/bin/espial".to_string()
-    } else {
-        exe.display().to_string()
-    };
-    let unit = format!(
+fn render_service_unit(exec_start: &str) -> String {
+    format!(
         "[Unit]\n\
          Description=espial - live quota monitor for all AI subscription accounts\n\
          After=network-online.target\n\
@@ -690,10 +683,22 @@ fn cmd_service(rest: &[String]) -> Result<(), String> {
          Restart=on-failure\n\
          RestartSec=60\n\
          Nice=10\n\
+         NoNewPrivileges=yes\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-    );
+    )
+}
+
+fn cmd_service(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &["--install"])?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exec_start = if exe == util::home().join(".local/bin/espial") {
+        "%h/.local/bin/espial".to_string()
+    } else {
+        exe.display().to_string()
+    };
+    let unit = render_service_unit(&exec_start);
     if !a.has(&["--install"]) {
         print!("{unit}");
         println!("\n# Install it with: espial service --install");
@@ -709,4 +714,17 @@ fn cmd_service(rest: &[String]) -> Result<(), String> {
         util::tilde(&path)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_unit_matches_shipped_file() {
+        assert_eq!(
+            render_service_unit("%h/.local/bin/espial"),
+            include_str!("../systemd/espial.service")
+        );
+    }
 }

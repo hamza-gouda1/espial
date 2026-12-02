@@ -8,6 +8,7 @@ ExecStart=%h/.local/bin/espial daemon
 Restart=on-failure
 RestartSec=60
 Nice=10
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target
