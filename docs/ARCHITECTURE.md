@@ -24,31 +24,34 @@ Espial splits background collection from desktop presentation behind a file-lock
                           ▼
    espial --json --cached --all  ──▶  GNOME Shell Extension (extension.js + logic.js)
                                  ──▶  GTK 4 / Libadwaita Preferences (prefs.js)
+   espial mcp (stdio JSON-RPC)   ──▶  AI Coding Agents (4 read-only tools, 2 resources)
 ```
 
 ## Design constraints
 
-- **Single compact binary:** Release builds (`opt-level = "s"`, LTO, `codegen-units = 1`, `strip = true`, `panic = "abort"`) produce an ~2.0 MB static-linked-Rust CLI & daemon binary with no runtime dependencies beyond `glibc`, optional provider CLIs (`codex`, `claude`), and `secret-tool` for Z.ai keys.
-- **Minimal dependency surface:** Three direct crates in [`Cargo.toml`](../Cargo.toml) (`serde`, `serde_json`, `ureq` with pure-Rust `rustls` TLS). There is no async runtime, no OpenSSL system linkage, and no external datetime crate—RFC 3339 timestamps are parsed using Howard Hinnant's civil-calendar algorithm in [`src/util.rs`](../src/util.rs).
+- **Single compact binary:** Release builds (`opt-level = "s"`, LTO, `codegen-units = 1`, `strip = true`, `panic = "abort"`) produce an ~2.1 MB static-linked-Rust CLI, MCP server & daemon binary with no runtime dependencies beyond `glibc`, optional provider CLIs (`codex`, `claude`), and `secret-tool` for Z.ai keys.
+- **Minimal dependency surface:** Three direct crates in [`Cargo.toml`](../Cargo.toml) (`serde`, `serde_json`, `ureq` with pure-Rust `rustls` TLS). There is no async runtime, no OpenSSL system linkage, no external MCP framework crate, and no external datetime crate—RFC 3339 timestamps are parsed using Howard Hinnant's civil-calendar algorithm in [`src/util.rs`](../src/util.rs).
 - **Zero-polling GNOME Shell integration:** The extension reads cached snapshots via `espial --json --cached --all` and watches `~/.config/espial` and `~/.local/share/espial` through `Gio.FileMonitor`, preventing Shell frame drops.
 
 ## Module map
 
-### Rust CLI & Daemon (`src/`)
+### Rust CLI, MCP Server & Daemon (`src/`)
 
 | Module | Responsibility |
 |---|---|
-| [`src/main.rs`](../src/main.rs) | CLI dispatch, guided `add`, `daemon` loop, `service` unit rendering (`render_service_unit`), and account visibility/config commands |
+| [`src/main.rs`](../src/main.rs) | CLI dispatch, guided `add`, `daemon` loop, `service` unit rendering (`render_service_unit`), `mcp` entrypoint, and account visibility/config commands |
+| [`src/mcp.rs`](../src/mcp.rs) | Security-hardened stdio MCP server (`get_quota`, `recommend_account`, `get_alerts`, `get_quota_history`, resources, rate limiter, bounded framing, output sanitizer, `0600` audit log) |
 | [`src/config.rs`](../src/config.rs) | `~/.config/espial/config.json` persistence, provider aliases/free-form parsing, shared Codex detection, and Antigravity account memory |
 | [`src/state.rs`](../src/state.rs) | `Window`, `Perk`, `Snapshot`, and `AccountState` models in `~/.local/share/espial/state.json`; pool headroom projection |
 | [`src/poll.rs`](../src/poll.rs) | File-locked `poll()`, `std::thread::scope` fan-out, adaptive busy intervals, backoff, and `history.jsonl` delta logging |
-| [`src/display.rs`](../src/display.rs) | Terminal ANSI table, expired-window projection (`projected()`), and `--json` schema consumed by the extension |
+| [`src/display.rs`](../src/display.rs) | Terminal ANSI table, expired-window projection (`account_views()` / `projected()`), and `--json` schema consumed by the extension |
 | [`src/codex.rs`](../src/codex.rs) | Spawns official `codex app-server` in an isolated `CODEX_HOME` and reads `account/rateLimits/read` + credits |
 | [`src/antigravity.rs`](../src/antigravity.rs) | Discovers the active Antigravity language-server daemon (`~/.gemini/antigravity/daemon/hub_*.json`, PID-checked) and queries local RPC |
 | [`src/claude.rs`](../src/claude.rs) | Queries `/api/oauth/usage` with an isolated `CLAUDE_CONFIG_DIR` and renews OAuth tokens under a per-account file lock |
 | [`src/zai.rs`](../src/zai.rs) | Queries Z.ai quota and reset-pack APIs using keys fetched from GNOME Keyring |
 | [`src/keyring.rs`](../src/keyring.rs) | Thin wrapper over `secret-tool` (`service=espial`, `account=<id>`) |
 | [`src/util.rs`](../src/util.rs) | XDG paths, atomic `0600` file writes (`write_private`), `0700` directory creation, RFC 3339 parser, email masking, and shared `ureq` client |
+| [`tests/mcp_stdio.rs`](../tests/mcp_stdio.rs) | Real subprocess stdio integration tests verifying JSON-RPC lifecycle, redaction, and `0600` audit logging |
 
 ### GNOME Shell Extension & Tooling
 

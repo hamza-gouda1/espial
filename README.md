@@ -76,12 +76,27 @@ espial.service (systemd) ──▶ state.lock + std::thread::scope pollers ─�
                                                         GNOME Shell top bar + GTK 4 Preferences
 ```
 
-- **Minimal Rust footprint:** ~2.0 MB stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` over pure-Rust `rustls`) — no async runtime and no OpenSSL system linkage.
+- **Minimal Rust footprint:** ~2.1 MB stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` over pure-Rust `rustls`) — no async runtime and no OpenSSL system linkage.
 - **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock`, fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
 - **Zero-polling Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
+- **Agent-native MCP server (`espial mcp`):** Zero-dependency read-only stdio JSON-RPC 2.0 server with strict input schemas, bounded framing, rate limiting, and secret/PII redaction ([docs/AGENT_API.md](docs/AGENT_API.md)).
 - **Defense in depth:** Isolated `0700` account directories, `0600` atomic `fsync` + `rename` writes, GNOME Keyring API-key storage, and `NoNewPrivileges=yes` on the systemd user unit.
 
 Full module map and concurrency notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Agent Access (MCP)
+
+Espial includes a built-in stdio MCP server (`espial mcp`) so Claude Code, Codex, Cursor, Antigravity, and other MCP clients can inspect quota headroom without shell access:
+
+```bash
+espial mcp --print-config
+```
+
+- **4 read-only tools (`readOnlyHint: true`):** `get_quota`, `recommend_account`, `get_alerts`, and `get_quota_history` (deltas and burn-rate projections from `history.jsonl`).
+- **2 resources:** `espial://quota/current` and `espial://alerts`.
+- **Hardened by default:** Cache-only unless explicitly launched with `--allow-live` (`>= 30s` cooldown + backoff respected), 64 KiB request cap, 60 calls/min rate limit, strict `additionalProperties: false` schema checks, automatic ANSI/email/bearer/JWT/home-path redaction, and `0600` `mcp-audit.jsonl` logging.
+
+Full tool schemas and threat model: [docs/AGENT_API.md](docs/AGENT_API.md).
 
 ## GNOME Shell Extension (GNOME 45–49)
 
@@ -96,20 +111,20 @@ Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecr
 
 ### Option 1: Verified release archives
 
-Download the latest release assets (`espial-0.1.0-x86_64-linux-gnu.tar.gz` or `espial-0.1.0.tar.gz`, optional `espial@hamza-gouda-0.1.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
+Download the latest release assets (`espial-0.2.0-x86_64-linux-gnu.tar.gz` or `espial-0.2.0.tar.gz`, optional `espial@hamza-gouda-0.2.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
 
 ```bash
 sha256sum -c SHA256SUMS
 # Optional SLSA build provenance check via GitHub CLI:
-gh attestation verify espial-0.1.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
+gh attestation verify espial-0.2.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
 ```
 
 Then either unpack the source tarball and run `./install.sh`, or install the prebuilt binary + extension bundle:
 
 ```bash
-tar -xzf espial-0.1.0-x86_64-linux-gnu.tar.gz
-install -Dm755 espial-0.1.0-x86_64-linux-gnu/espial ~/.local/bin/espial
-gnome-extensions install --force espial@hamza-gouda-0.1.0.shell-extension.zip
+tar -xzf espial-0.2.0-x86_64-linux-gnu.tar.gz
+install -Dm755 espial-0.2.0-x86_64-linux-gnu/espial ~/.local/bin/espial
+gnome-extensions install --force espial@hamza-gouda-0.2.0.shell-extension.zip
 ~/.local/bin/espial service --install
 systemctl --user daemon-reload && systemctl --user enable --now espial.service
 ```
@@ -153,13 +168,15 @@ espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
 
 espial daemon [--interval 300] run background polling loop
 espial service [--install]     print or install systemd user unit
+espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
+                               run read-only stdio MCP server (or print config)
 ```
 
 ## Files & Privacy
 
 - `~/.config/espial/config.json` — account list, visibility flags, and settings (mode `0600`)
 - `~/.local/share/espial/accounts/<id>/` — isolated Codex/Claude login directories (mode `0700`)
-- `~/.local/share/espial/state.json` & `history.jsonl` — latest snapshots and usage change history (mode `0600`, numbers only — no emails or tokens)
+- `~/.local/share/espial/state.json`, `history.jsonl`, & `mcp-audit.jsonl` — latest snapshots, usage change history, and optional MCP call audit log (mode `0600`, numbers only — no emails or tokens)
 - Z.ai API keys — stored in GNOME Keyring (`service=espial`, `account=<id>`)
 
 ## Development & Testing
@@ -168,7 +185,7 @@ espial service [--install]     print or install systemd user unit
 ./dev/check.sh
 ```
 
-Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (25 unit tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
+Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (35 unit tests + 2 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
 
 See [docs/RELEASE_CHECKS.md](docs/RELEASE_CHECKS.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 
