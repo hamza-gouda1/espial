@@ -1,0 +1,712 @@
+//! espial: live quota monitor for every AI subscription account at once.
+
+mod antigravity;
+mod claude;
+mod codex;
+mod config;
+mod display;
+mod keyring;
+mod poll;
+mod state;
+mod util;
+mod zai;
+
+use config::{Account, Config, Provider};
+use state::State;
+use std::io::{IsTerminal, Write};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+const HELP: &str = "\
+espial - live quota monitor for every AI subscription account at once
+
+USAGE
+  espial                     show every visible account's quota
+  espial -l, --live          check accounts right now (add --only <id> for one)
+  espial -a, --all           include hidden accounts
+  espial --cached            read cached state without polling
+  espial --json              machine-readable output (for a top bar / scripts)
+
+  espial add                 guided: asks which service and a name
+  espial add codex  <name> [--label \"Shown name\"] [--device]
+  espial add claude <name> [--label \"Shown name\"]
+  espial add zai    <name> [--label \"Shown name\"]
+  espial login <id>          sign an account in again (after it expired)
+  espial list                accounts and where their logins live
+  espial rename <id> \"New label\"
+  espial hide <id|service>   hide an account or service (e.g. glm) from display & polling
+  espial show <id|service>   show a previously hidden account or service
+  espial remove <id>
+  espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
+
+  espial daemon [--interval SECS]   keep checking in the foreground (default 300 s)
+  espial service [--install]        print or install the systemd user service
+
+Every account you add gets its own separate login, so your apps are never
+signed out. Codex and Claude logins are made by the official `codex` and
+`claude` sign-in and kept in ~/.local/share/espial/accounts/<id>.
+Z.ai keys are kept in GNOME Keyring. The Codex app's own login shows up
+automatically (read only).
+
+Antigravity accounts come from the Antigravity app: espial remembers every
+account the app has been signed in to. The open one is live; the others show
+their last numbers, refilled once their reset time passes.
+";
+
+/// Why there is no `espial add antigravity`, and what to do instead.
+const ANTIGRAVITY_HOW: &str = "\
+Antigravity accounts are added through the Antigravity app, not here: Google refuses
+quota requests from anything but its own apps (\"This client is no longer supported\").
+
+espial remembers every account the Antigravity app has been signed in to:
+  - the account open in the app shows live numbers;
+  - the others keep their last numbers, shown as refilled once their reset time passes.
+
+To add one: open Antigravity, sign in to (or switch to) that account, and within
+5 minutes it appears in Espial. Switch to an account now and then to refresh it.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("espial: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let first = args.first().map(String::as_str);
+    if matches!(first, Some("-h" | "--help" | "help")) {
+        print!("{HELP}");
+        return Ok(());
+    }
+    if matches!(first, Some("-V" | "--version" | "version")) {
+        println!("espial {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let (cmd, rest) = match first {
+        None => ("status", args),
+        Some(a) if a.starts_with('-') => ("status", args),
+        Some(a) => (a, &args[1..]),
+    };
+    match cmd {
+        "status" => cmd_status(rest),
+        "add" => cmd_add(rest),
+        "login" => cmd_login(rest),
+        "list" | "ls" => cmd_list(rest),
+        "rename" => cmd_rename(rest),
+        "hide" => cmd_visibility(rest, true),
+        "show" | "unhide" => cmd_visibility(rest, false),
+        "remove" | "rm" => cmd_remove(rest),
+        "config" => cmd_config(rest),
+        "daemon" => cmd_daemon(rest),
+        "service" => cmd_service(rest),
+        other => Err(format!("unknown command '{other}' (see `espial help`)")),
+    }
+}
+
+struct Args {
+    pos: Vec<String>,
+    flags: Vec<(String, Option<String>)>,
+}
+
+impl Args {
+    fn has(&self, names: &[&str]) -> bool {
+        self.flags.iter().any(|(k, _)| names.contains(&k.as_str()))
+    }
+    fn value(&self, name: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_deref())
+    }
+}
+
+/// `valued` flags take a value; `switches` don't. Anything else is an error.
+fn parse_args(rest: &[String], valued: &[&str], switches: &[&str]) -> Result<Args, String> {
+    let mut a = Args {
+        pos: Vec::new(),
+        flags: Vec::new(),
+    };
+    let mut it = rest.iter();
+    while let Some(x) = it.next() {
+        if let Some((k, v)) = x.split_once('=').filter(|(k, _)| valued.contains(k)) {
+            a.flags.push((k.to_string(), Some(v.to_string())));
+        } else if valued.contains(&x.as_str()) {
+            let v = it.next().ok_or_else(|| format!("{x} needs a value"))?;
+            a.flags.push((x.clone(), Some(v.clone())));
+        } else if switches.contains(&x.as_str()) {
+            a.flags.push((x.clone(), None));
+        } else if x.starts_with('-') && x.len() > 1 {
+            return Err(format!("unknown option '{x}' (see `espial help`)"));
+        } else {
+            a.pos.push(x.clone());
+        }
+    }
+    Ok(a)
+}
+
+fn cmd_status(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(
+        rest,
+        &["--only"],
+        &["-l", "--live", "--json", "-a", "--all", "--cached"],
+    )?;
+    let cfg = Config::load()?;
+    let include_hidden = a.has(&["-a", "--all"]);
+    let json = a.has(&["--json"]);
+    if cfg.accounts.is_empty() {
+        if json {
+            display::print_json(&cfg, &State::load(), include_hidden);
+        } else {
+            println!("No accounts yet. Add one, for example:\n  espial add codex work\n  espial add claude main\n  espial add zai main");
+        }
+        return Ok(());
+    }
+    let mut st = State::load();
+    let stale_after = (cfg.interval_secs as i64) * 2 + 60;
+    let never_checked = cfg
+        .accounts
+        .iter()
+        .any(|acc| !acc.hidden && !st.accounts.contains_key(&acc.id));
+    let stale = st
+        .newest_attempt()
+        .is_none_or(|t| util::now() - t > stale_after);
+    let live = a.has(&["-l", "--live"]);
+    if !a.has(&["--cached"]) && (live || never_checked || stale) {
+        st = poll::poll(&cfg, live, a.value("--only"))?;
+    }
+    if json {
+        display::print_json(&cfg, &st, include_hidden);
+    } else {
+        display::print_table(&cfg, &st, include_hidden);
+    }
+    Ok(())
+}
+
+fn sanitize(name: &str) -> Result<String, String> {
+    let s: String = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .collect();
+    let ok = !s.is_empty()
+        && s.len() <= 24
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(s)
+    } else {
+        Err(format!(
+            "'{name}' isn't a usable name: use up to 24 letters, digits, - or _"
+        ))
+    }
+}
+
+fn run_interactive(mut cmd: Command, what: &str) -> Result<(), String> {
+    let st = cmd.status().map_err(|e| format!("can't run {what}: {e}"))?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("{what} didn't finish ({st})"))
+    }
+}
+
+/// Sign an account in, into its own folder (Codex/Claude) or the keyring (Z.ai).
+fn sign_in(cfg: &Config, acc: &Account, device: bool) -> Result<(), String> {
+    if acc.provider == Provider::Antigravity {
+        return Err(ANTIGRAVITY_HOW.into());
+    }
+    if acc.shared {
+        return Err(format!(
+            "'{}' is the {} app's own login. Switch accounts in that app; \
+             add other accounts with `espial add {} <name>`.",
+            acc.id,
+            acc.provider.title(),
+            acc.provider.name()
+        ));
+    }
+    match acc.provider {
+        Provider::Zai => zai::store_key(&acc.id, &acc.label),
+        Provider::Antigravity => Err(ANTIGRAVITY_HOW.into()),
+        Provider::Codex | Provider::Claude => {
+            let home = acc.home_path().ok_or("this account has no login folder")?;
+            util::mkdir_private(&home).map_err(|e| format!("{}: {e}", util::tilde(&home)))?;
+            if acc.provider == Provider::Codex {
+                println!(
+                    "Opening the official Codex sign-in for '{}'.\n\
+                     Sign in with the ChatGPT account you want to see here.\n",
+                    acc.label
+                );
+                run_interactive(
+                    codex::login_command(&codex::bin(cfg), &home, device),
+                    "codex login",
+                )
+            } else {
+                println!(
+                    "Opening the official Claude sign-in for '{}'.\n\
+                     Sign in with the Claude account you want to see here.\n",
+                    acc.label
+                );
+                run_interactive(
+                    claude::login_command(&claude::bin(cfg), &home),
+                    "claude auth login",
+                )?;
+                if claude::has_login(&home) {
+                    Ok(())
+                } else {
+                    Err("the sign-in finished, but no login was saved in the account folder".into())
+                }
+            }
+        }
+    }
+}
+
+/// Check one account right away and say what we found.
+fn report_one(cfg: &Config, acc: &Account) {
+    let st = match poll::poll(cfg, true, Some(&acc.id)) {
+        Ok(st) => st,
+        Err(e) => return eprintln!("espial: {e}"),
+    };
+    let Some(s) = st.accounts.get(&acc.id) else {
+        return;
+    };
+    if let Some(e) = &s.error {
+        println!("⚠ {}: {e}", acc.label);
+        return;
+    }
+    let Some(snap) = &s.last_ok else { return };
+    let windows: Vec<String> = snap
+        .windows
+        .iter()
+        .map(|w| format!("{} {:.0}% left", w.name, w.left()))
+        .collect();
+    println!(
+        "✓ {}  {}  plan: {}  {}",
+        acc.label,
+        snap.email
+            .as_deref()
+            .map(util::mask_email)
+            .unwrap_or_default(),
+        snap.plan.as_deref().unwrap_or("?"),
+        windows.join(" · ")
+    );
+    let twin = cfg.accounts.iter().find(|o| {
+        o.id != acc.id
+            && o.provider == acc.provider
+            && snap.account_key.is_some()
+            && st
+                .accounts
+                .get(&o.id)
+                .and_then(|x| x.last_ok.as_ref())
+                .and_then(|x| x.account_key.as_ref())
+                == snap.account_key.as_ref()
+    });
+    match twin {
+        Some(o) if o.shared => println!(
+            "  (this is also the account the {} app is signed in to right now)",
+            o.provider.title()
+        ),
+        Some(o) => println!(
+            "  Note: this is the same account as '{}' ({}).",
+            o.label, o.id
+        ),
+        None => {}
+    }
+}
+
+fn prompt(question: &str) -> Result<String, String> {
+    print!("{question}");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    if std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        println!();
+        return Err("cancelled".into());
+    }
+    Ok(answer.trim().to_string())
+}
+
+/// Ask which service until the answer makes sense.
+fn ask_service() -> Result<(Provider, Option<String>), String> {
+    let list: Vec<String> = Provider::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{}) {}", i + 1, p.title()))
+        .collect();
+    println!("  {}\n", list.join("   "));
+    loop {
+        let answer = prompt("Which service? Type its number or name: ")?;
+        if let Some(found) = Provider::understand(&answer) {
+            return Ok(found);
+        }
+        if !answer.is_empty() {
+            println!(
+                "  '{answer}' isn't one of them. Type 1-4, or codex, antigravity, claude or zai."
+            );
+        }
+    }
+}
+
+/// Ask for the account's short name until it is usable and not taken.
+fn ask_name(
+    cfg: &Config,
+    provider: Provider,
+    mut suggested: Option<String>,
+) -> Result<String, String> {
+    loop {
+        let raw = match suggested.take() {
+            Some(n) => n,
+            None => prompt(&format!(
+                "A short name for this {} account (e.g. main, work, b): ",
+                provider.title()
+            ))?,
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let name = match sanitize(&raw) {
+            Ok(n) => n,
+            Err(e) => {
+                println!("  {e}");
+                continue;
+            }
+        };
+        let id = format!("{}-{name}", provider.name());
+        if cfg.find(&id).is_some() {
+            println!("  You already have '{id}'. Pick another name (or run `espial login {id}` to sign it in again).");
+            continue;
+        }
+        return Ok(name);
+    }
+}
+
+fn cmd_add(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &["--label"], &["--device"])?;
+    // In a terminal, whatever is missing is asked for (the top-bar "Add an account…" opens this).
+    let tty = std::io::stdin().is_terminal();
+    let guided = tty && a.pos.len() < 2;
+    let mut cfg = Config::load()?;
+    let unknown =
+        |p: &str| format!("unknown service '{p}' (use codex, antigravity, claude or zai)");
+    let antigravity_stop = |p: Provider| -> Result<(), String> {
+        if p == Provider::Antigravity {
+            Err(ANTIGRAVITY_HOW.into())
+        } else {
+            Ok(())
+        }
+    };
+    let (provider, name) =
+        match a.pos.as_slice() {
+            [p, n] => {
+                let prov = Provider::parse(p).ok_or_else(|| unknown(p))?;
+                antigravity_stop(prov)?;
+                (prov, sanitize(n)?)
+            }
+            [p] if tty => {
+                let (prov, n) = Provider::understand(p).ok_or_else(|| unknown(p))?;
+                antigravity_stop(prov)?;
+                (prov, ask_name(&cfg, prov, n)?)
+            }
+            [] if tty => {
+                println!("Add an account to espial\n");
+                let (prov, n) = ask_service()?;
+                antigravity_stop(prov)?;
+                if let Some(n) = &n {
+                    println!("  → {}, account name '{n}'", prov.title());
+                }
+                (prov, ask_name(&cfg, prov, n)?)
+            }
+            _ => return Err(
+                "usage: espial add <codex|antigravity|claude|zai> <name> [--label \"Shown name\"]"
+                    .into(),
+            ),
+        };
+    let prefix_dash = format!("{}-", provider.name());
+    let prefix_under = format!("{}_", provider.name());
+    let clean_name = name
+        .strip_prefix(&prefix_dash)
+        .or_else(|| name.strip_prefix(&prefix_under))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&name);
+    let id = format!("{}-{clean_name}", provider.name());
+    if cfg.find(&id).is_some() {
+        return Err(format!(
+            "'{id}' already exists. To sign it in again: espial login {id}"
+        ));
+    }
+    let home = match provider {
+        Provider::Zai => None,
+        _ => Some(util::tilde(&util::data_dir().join("accounts").join(&id))),
+    };
+    let default_label = format!("{} {clean_name}", provider.title());
+    let label = match a.value("--label") {
+        Some(l) => l.to_string(),
+        None if guided => {
+            let l = prompt(&format!("Name to show [{default_label}]: "))?;
+            if l.is_empty() {
+                default_label
+            } else {
+                l
+            }
+        }
+        None => default_label,
+    };
+    let acc = Account {
+        id: id.clone(),
+        provider,
+        label,
+        home,
+        shared: false,
+        email: None,
+        hidden: false,
+    };
+    sign_in(&cfg, &acc, a.has(&["--device"]))?;
+    cfg.accounts.push(acc.clone());
+    cfg.save()?;
+    println!("\nAdded '{}' as {id}. Checking its quota…", acc.label);
+    report_one(&cfg, &acc);
+    Ok(())
+}
+
+fn cmd_login(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &["--device"])?;
+    let [id] = a.pos.as_slice() else {
+        return Err("usage: espial login <id>".into());
+    };
+    let cfg = Config::load()?;
+    let acc = cfg
+        .find(id)
+        .ok_or_else(|| format!("no account '{id}' (see `espial list`)"))?
+        .clone();
+    sign_in(&cfg, &acc, a.has(&["--device"]))?;
+    report_one(&cfg, &acc);
+    Ok(())
+}
+
+fn cmd_list(rest: &[String]) -> Result<(), String> {
+    parse_args(rest, &[], &[])?;
+    let cfg = Config::load()?;
+    if cfg.accounts.is_empty() {
+        println!("No accounts yet (see `espial help`).");
+    } else {
+        display::print_list(&cfg, &State::load());
+    }
+    Ok(())
+}
+
+fn cmd_rename(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &[])?;
+    let [id, label] = a.pos.as_slice() else {
+        return Err("usage: espial rename <id> \"New label\"".into());
+    };
+    let mut cfg = Config::load()?;
+    let acc = cfg
+        .find_mut(id)
+        .ok_or_else(|| format!("no account '{id}'"))?;
+    acc.label = label.clone();
+    cfg.save()?;
+    println!("Renamed {id} to '{label}'.");
+    Ok(())
+}
+
+fn cmd_visibility(rest: &[String], hidden: bool) -> Result<(), String> {
+    let a = parse_args(rest, &[], &[])?;
+    let [target] = a.pos.as_slice() else {
+        let verb = if hidden { "hide" } else { "show" };
+        return Err(format!("usage: espial {verb} <id|service>"));
+    };
+    let mut cfg = Config::load()?;
+    let labels = cfg.set_hidden_matching(target, hidden)?;
+    cfg.save()?;
+    let verb = if hidden { "Hidden" } else { "Shown" };
+    println!("{verb}: {}", labels.join(", "));
+    Ok(())
+}
+
+fn cmd_config(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &["--json"])?;
+    let mut cfg = Config::load()?;
+    match a.pos.as_slice() {
+        [] => {
+            if a.has(&["--json"]) {
+                let out = serde_json::json!({
+                    "interval_secs": cfg.interval_secs,
+                    "antigravity_pools": cfg.antigravity_pools,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                let pools = if cfg.antigravity_pools.is_empty() {
+                    "all".to_string()
+                } else {
+                    cfg.antigravity_pools.join(", ")
+                };
+                println!("interval_secs: {}", cfg.interval_secs);
+                println!("antigravity_pools: {pools}");
+            }
+            Ok(())
+        }
+        [k, v] if k == "set-interval" => {
+            let secs: u64 = v.parse().map_err(|_| format!("bad interval '{v}'"))?;
+            cfg.interval_secs = secs.max(60);
+            cfg.save()?;
+            println!("interval_secs = {}", cfg.interval_secs);
+            Ok(())
+        }
+        [k, v] if k == "set-pools" => {
+            cfg.antigravity_pools = match v.trim().to_ascii_lowercase().as_str() {
+                "all" | "empty" => Vec::new(),
+                "gemini" => vec!["Gemini".into()],
+                "both" => vec!["Gemini".into(), "Claude/GPT".into()],
+                _ => v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            };
+            cfg.save()?;
+            println!("antigravity_pools = {:?}", cfg.antigravity_pools);
+            Ok(())
+        }
+        _ => Err(
+            "usage: espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]"
+                .into(),
+        ),
+    }
+}
+
+fn cmd_remove(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &[])?;
+    let [id] = a.pos.as_slice() else {
+        return Err("usage: espial remove <id>".into());
+    };
+    let mut cfg = Config::load()?;
+    let pos = cfg
+        .accounts
+        .iter()
+        .position(|x| &x.id == id)
+        .ok_or_else(|| format!("no account '{id}'"))?;
+    let acc = cfg.accounts.remove(pos);
+    cfg.save()?;
+    match (acc.provider, acc.shared) {
+        (Provider::Zai, _) => {
+            keyring::clear(&acc.id);
+            println!("Removed '{}' and its saved API key.", acc.label);
+        }
+        (Provider::Antigravity, _) if acc.email.is_some() => {
+            // Also drops a Google sign-in saved by an older espial, if there is one.
+            keyring::clear(&acc.id);
+            if let Some(e) = &acc.email {
+                cfg.antigravity_forgotten.push(e.clone());
+                cfg.save()?;
+            }
+            println!(
+                "Removed '{}'. espial won't remember it again, even when the app shows it.",
+                acc.label
+            );
+        }
+        (_, true) => println!(
+            "Removed '{}' from the list. The {} app's own login is untouched.",
+            acc.label,
+            acc.provider.title()
+        ),
+        _ => println!(
+            "Removed '{}'. Its login is still in {}; delete that folder to discard it.",
+            acc.label,
+            acc.home.as_deref().unwrap_or("?")
+        ),
+    }
+    Ok(())
+}
+
+fn cmd_daemon(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &["--interval"], &[])?;
+    let flag = match a.value("--interval") {
+        Some(v) => Some(
+            v.parse::<u64>()
+                .map_err(|_| format!("bad --interval '{v}'"))?,
+        ),
+        None => None,
+    };
+    eprintln!("espial daemon started");
+    // Wake every 30 s; each account is checked when it's due (sooner while it's in use).
+    let mut last_errors = String::new();
+    loop {
+        match Config::load() {
+            Ok(mut cfg) => {
+                if let Some(secs) = flag {
+                    cfg.interval_secs = secs.max(60);
+                }
+                if cfg.accounts.iter().any(|a| !a.hidden) {
+                    match poll::poll(&cfg, false, None) {
+                        Ok(st) => {
+                            let errors: Vec<String> = st
+                                .accounts
+                                .iter()
+                                .filter(|(id, _)| cfg.find(id).is_some_and(|a| !a.hidden))
+                                .filter_map(|(id, s)| {
+                                    s.error.as_ref().map(|e| format!("{id}: {e}"))
+                                })
+                                .collect();
+                            let joined = errors.join("; ");
+                            if joined != last_errors && !joined.is_empty() {
+                                eprintln!("{joined}");
+                            }
+                            last_errors = joined;
+                        }
+                        Err(e) => eprintln!("poll failed: {e}"),
+                    }
+                }
+            }
+            Err(e) => eprintln!("{e}"),
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn cmd_service(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(rest, &[], &["--install"])?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exec_start = if exe == util::home().join(".local/bin/espial") {
+        "%h/.local/bin/espial".to_string()
+    } else {
+        exe.display().to_string()
+    };
+    let unit = format!(
+        "[Unit]\n\
+         Description=espial - live quota monitor for all AI subscription accounts\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         ExecStart={exec_start} daemon\n\
+         Restart=on-failure\n\
+         RestartSec=60\n\
+         Nice=10\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+    );
+    if !a.has(&["--install"]) {
+        print!("{unit}");
+        println!("\n# Install it with: espial service --install");
+        return Ok(());
+    }
+    let path = util::config_home().join("systemd/user/espial.service");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, unit).map_err(|e| format!("{}: {e}", util::tilde(&path)))?;
+    println!(
+        "Wrote {}.\nStart it now and at every login with:\n  systemctl --user daemon-reload && systemctl --user enable --now espial",
+        util::tilde(&path)
+    );
+    Ok(())
+}
