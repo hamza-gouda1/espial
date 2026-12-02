@@ -1,0 +1,22 @@
+[package]
+name = "espial"
+version = "0.1.0"
+edition = "2021"
+description = "Live quota monitor for every AI subscription account at once"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hamza-gouda1/espial"
+readme = "README.md"
+keywords = ["cli", "gnome", "quota", "monitor", "ai"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
