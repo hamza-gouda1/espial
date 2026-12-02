@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# Copyright (C) Hamza Gouda
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for dev/release_archive.py version sync and reproducible archive generation."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "dev"))
+
+import release_archive  # noqa: E402
+
+
+class ReleaseArchiveTest(unittest.TestCase):
+    def test_repo_version_sync(self) -> None:
+        version = release_archive.verify_version_sync(REPO_ROOT)
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+
+    def test_rejects_mismatched_tag(self) -> None:
+        with self.assertRaises(ValueError):
+            release_archive.verify_version_sync(REPO_ROOT, "v9.9.9")
+
+    def test_deterministic_archives_from_temp_tag(self) -> None:
+        version = release_archive.verify_version_sync(REPO_ROOT)
+        tag = f"v{version}"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_repo = tmp / "repo"
+            fake_repo.mkdir()
+
+            for rel in ("Cargo.toml", "CHANGELOG.md", "LICENSE", "README.md"):
+                shutil.copy2(REPO_ROOT / rel, fake_repo / rel)
+            (fake_repo / "systemd").mkdir()
+            shutil.copy2(REPO_ROOT / "systemd" / "espial.service", fake_repo / "systemd" / "espial.service")
+            (fake_repo / "gnome-extension").mkdir()
+            shutil.copytree(
+                REPO_ROOT / "gnome-extension" / "espial@hamza-gouda",
+                fake_repo / "gnome-extension" / "espial@hamza-gouda",
+            )
+
+            env = {
+                "GIT_AUTHOR_NAME": "Espial Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Espial Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "PATH": "/usr/bin:/bin:/usr/local/bin",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=fake_repo, check=True, env=env)
+            subprocess.run(["git", "add", "."], cwd=fake_repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "test snapshot"], cwd=fake_repo, check=True, env=env)
+            subprocess.run(["git", "tag", "-a", tag, "-m", f"Espial {tag}"], cwd=fake_repo, check=True, env=env)
+
+            dummy_bin = tmp / "espial"
+            dummy_bin.write_bytes(b"#!/bin/sh\necho espial\n")
+            dummy_bin.chmod(0o755)
+
+            out1 = tmp / "out1"
+            out2 = tmp / "out2"
+            ref = f"refs/tags/{tag}"
+
+            for out in (out1, out2):
+                artifacts = [
+                    release_archive.build_source_archive(fake_repo, ref, version, out),
+                    release_archive.build_extension_zip(fake_repo, ref, version, out),
+                    release_archive.build_binary_archive(
+                        fake_repo,
+                        ref,
+                        version,
+                        dummy_bin,
+                        "x86_64-linux-gnu",
+                        out,
+                    ),
+                ]
+                release_archive.write_checksums(out, artifacts)
+
+            src_name = f"espial-{version}.tar.gz"
+            ext_name = f"espial@hamza-gouda-{version}.shell-extension.zip"
+            bin_name = f"espial-{version}-x86_64-linux-gnu.tar.gz"
+
+            for fname in (src_name, ext_name, bin_name, "SHA256SUMS"):
+                self.assertEqual((out1 / fname).read_bytes(), (out2 / fname).read_bytes(), fname)
+
+            with zipfile.ZipFile(out1 / ext_name) as zf:
+                names = set(zf.namelist())
+                for required in (
+                    "metadata.json",
+                    "extension.js",
+                    "logic.js",
+                    "prefs.js",
+                    "stylesheet.css",
+                    "schemas/gschemas.compiled",
+                ):
+                    self.assertIn(required, names)
+
+            with tarfile.open(out1 / bin_name, "r:gz") as tf:
+                members = {m.name: m for m in tf.getmembers()}
+                bin_member = members[f"espial-{version}-x86_64-linux-gnu/espial"]
+                self.assertEqual(bin_member.mode & 0o777, 0o755)
+                self.assertIn(
+                    f"espial-{version}-x86_64-linux-gnu/systemd/espial.service",
+                    members,
+                )
+
+            subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=out1, check=True, stdout=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    unittest.main()

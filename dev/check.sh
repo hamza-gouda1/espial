@@ -26,9 +26,15 @@ node tests/test_logic.mjs
 echo "==> GSettings schema"
 glib-compile-schemas --strict --dry-run gnome-extension/espial@hamza-gouda/schemas
 
+echo "==> Install/uninstall smoke test"
+bash tests/test_install.sh
+
+echo "==> Release archive & version sync tests"
+python3 -m unittest tests/test_release_archive.py -v
+
 if command -v shellcheck >/dev/null 2>&1; then
     echo "==> shellcheck"
-    shellcheck -S warning install.sh uninstall.sh dev/check.sh dev/shelltest/run.sh
+    shellcheck -S warning install.sh uninstall.sh dev/check.sh dev/shelltest/run.sh tests/test_install.sh
 else
     echo "==> shellcheck not installed (skipped)"
 fi
