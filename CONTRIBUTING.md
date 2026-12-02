@@ -1,6 +1,6 @@
 # Contributing
 
-Contributions are welcome. Before opening a pull request, run the full local check suite:
+Contributions are welcome. Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a map of the Rust CLI/daemon and GNOME Shell extension, and follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Before opening a pull request, run the full local check suite:
 
 ```bash
 ./dev/check.sh

@@ -1,15 +1,25 @@
-# Espial
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/espial-hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/espial-hero-light.svg">
+    <img src="docs/brand/espial-hero-dark.svg" alt="Espial" width="560">
+  </picture>
+</p>
 
-[![check](https://github.com/hamza-gouda1/espial/actions/workflows/check.yml/badge.svg)](https://github.com/hamza-gouda1/espial/actions/workflows/check.yml)
-![GNOME 45–49](https://img.shields.io/badge/GNOME-45--49-8E2A44)
-![Rust](https://img.shields.io/badge/CLI%20%26%20Daemon-Rust-C9AE86)
-![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
+<p align="center">
+  <a href="https://github.com/hamza-gouda1/espial/actions/workflows/check.yml"><img src="https://github.com/hamza-gouda1/espial/actions/workflows/check.yml/badge.svg" alt="check"></a>
+  <a href="https://github.com/hamza-gouda1/espial/actions/workflows/codeql.yml"><img src="https://github.com/hamza-gouda1/espial/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
+  <a href="https://github.com/hamza-gouda1/espial/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/espial?color=8E2A44&label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/GNOME-45--49-8E2A44" alt="GNOME 45–49">
+  <img src="https://img.shields.io/badge/CLI%20%26%20Daemon-Rust-C9AE86" alt="CLI and Daemon in Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
+</p>
 
 > *Espial* — from Chaucer, Shakespeare (*Hamlet*: *"lawful espials"*), and Francis Bacon: quiet, attentive watchkeeping without interfering.
 
 Live quota monitor for every AI subscription account at once — **Codex**, **Antigravity**, **Claude**, and **Z.ai (GLM)** — without signing out of any app. Pairs a single-binary **Rust CLI & systemd daemon** (`espial`) with a theme-adaptive **GNOME Shell top-bar extension** and native **GTK 4 / Libadwaita preferences**.
 
-```
+```text
 ACCOUNT                     PLAN    5H LEFT         WEEK LEFT       5H RESET  STATUS
 ● Codex A                   plus    ██████░░  83%   █████░░░  61%   2h 14m    updated 1m ago
 Codex B                     plus    ░░░░░░░░   4%!  ███░░░░░  40%   37m       updated 1m ago
@@ -56,6 +66,23 @@ Antigravity exposes two pools (**Gemini** and **Claude/GPT**). Only **Gemini** i
 | **Z.ai** | Free 5-hour / weekly reset packs (count, soonest expiry) | `api.z.ai/api/biz/customer-package-reset/list` |
 | **Claude** | Extra usage when enabled (spent / monthly limit) | `extra_usage` in `/api/oauth/usage` |
 
+## Architecture & Engineering
+
+```text
+espial.service (systemd) ──▶ state.lock + std::thread::scope pollers ──▶ state.json (0600)
+                                                                              │
+                                                                 Gio.FileMonitor (no polling)
+                                                                              ▼
+                                                        GNOME Shell top bar + GTK 4 Preferences
+```
+
+- **Minimal Rust footprint:** ~2.0 MB stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` over pure-Rust `rustls`) — no async runtime and no OpenSSL system linkage.
+- **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock`, fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
+- **Zero-polling Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
+- **Defense in depth:** Isolated `0700` account directories, `0600` atomic `fsync` + `rename` writes, GNOME Keyring API-key storage, and `NoNewPrivileges=yes` on the systemd user unit.
+
+Full module map and concurrency notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## GNOME Shell Extension (GNOME 45–49)
 
 - **Top bar:** Shows each visible service's roomiest account (`5h/week%`, `min%`, compact `dots`, or `icon`-only), usable free resets (`↺N`), and sign-in alerts (`⚠N`). Rate-limited `0%` accounts display `0%` cleanly rather than a false error icon; transient network glitches fall back to muted cached numbers.
@@ -65,7 +92,29 @@ Antigravity exposes two pools (**Gemini** and **Claude/GPT**). Only **Gemini** i
 
 ## Installation
 
-Requirements: Rust toolchain (`cargo`), `glib-compile-schemas` (`libglib2.0-bin`), and `secret-tool` (`libsecret-tools`, if using Z.ai keys).
+Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecret-tools`, if using Z.ai keys), and Rust (`cargo`) when building from source.
+
+### Option 1: Verified release archives
+
+Download the latest release assets (`espial-0.1.0-x86_64-linux-gnu.tar.gz` or `espial-0.1.0.tar.gz`, optional `espial@hamza-gouda-0.1.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
+
+```bash
+sha256sum -c SHA256SUMS
+# Optional SLSA build provenance check via GitHub CLI:
+gh attestation verify espial-0.1.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
+```
+
+Then either unpack the source tarball and run `./install.sh`, or install the prebuilt binary + extension bundle:
+
+```bash
+tar -xzf espial-0.1.0-x86_64-linux-gnu.tar.gz
+install -Dm755 espial-0.1.0-x86_64-linux-gnu/espial ~/.local/bin/espial
+gnome-extensions install --force espial@hamza-gouda-0.1.0.shell-extension.zip
+~/.local/bin/espial service --install
+systemctl --user daemon-reload && systemctl --user enable --now espial.service
+```
+
+### Option 2: Build from source
 
 ```bash
 git clone https://github.com/hamza-gouda1/espial.git
@@ -119,7 +168,9 @@ espial service [--install]     print or install systemd user unit
 ./dev/check.sh
 ```
 
-Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (24 unit tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, and `shellcheck`.
+Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (25 unit tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
+
+See [docs/RELEASE_CHECKS.md](docs/RELEASE_CHECKS.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 

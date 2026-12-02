@@ -1,0 +1,36 @@
+name: Bug report
+description: Something in Espial does not work, crashes, or shows wrong quota data
+labels: [bug]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI / Daemon
+        - GNOME Shell Extension
+        - GTK 4 Preferences
+        - Installer / systemd
+        - Multiple
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "`espial --version`, distro, GNOME Shell version, session type (`echo $XDG_SESSION_TYPE`), install method"
+      placeholder: "espial 0.1.0, Ubuntu 24.04, GNOME Shell 46.0, wayland, ./install.sh"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics
+      description: "Output of `espial --json --cached --all` (contains no tokens or emails), `journalctl --user -u espial -n 50 --no-pager`, and relevant `gnome-shell` journal errors"
+      render: text

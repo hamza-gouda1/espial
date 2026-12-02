@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/hamza-gouda1/espial/security/advisories/new
+    about: Account credentials, OAuth refresh locks, and keyring handling are security-sensitive; please do not report vulnerabilities publicly.
