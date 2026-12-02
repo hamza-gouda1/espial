@@ -13,6 +13,18 @@ const PROVIDERS: [Provider; 4] = [
     Provider::Zai,
 ];
 
+pub struct AccountView<'a> {
+    pub acc: &'a Account,
+    pub st: Option<&'a AccountState>,
+    /// This account is also the one its app is signed in to right now.
+    pub in_app: bool,
+    /// The last numbers, with windows whose reset time has passed shown as refilled when
+    /// they are not live (an Antigravity account that isn't open in the app).
+    pub snap: Option<Snapshot>,
+    pub offline: bool,
+    pub usable: bool,
+}
+
 struct Row<'a> {
     acc: &'a Account,
     st: Option<&'a AccountState>,
@@ -70,8 +82,7 @@ fn projected(s: &Snapshot, stale: bool, now: i64) -> Snapshot {
 /// Accounts in display order: by service, then as configured. An app's current login is
 /// hidden when that account has its own row (which then gets the "in app" mark), and the
 /// Antigravity app's login once espial remembers Antigravity accounts by email.
-fn all_rows<'a>(cfg: &'a Config, st: &'a State) -> Vec<Row<'a>> {
-    let now = util::now();
+fn all_rows_at<'a>(cfg: &'a Config, st: &'a State, now: i64) -> Vec<Row<'a>> {
     let state = |a: &Account| st.accounts.get(&a.id);
     let key_of = |a: &Account| {
         a.email
@@ -132,15 +143,46 @@ fn all_rows<'a>(cfg: &'a Config, st: &'a State) -> Vec<Row<'a>> {
 }
 
 fn rows<'a>(cfg: &'a Config, st: &'a State, include_hidden: bool) -> Vec<Row<'a>> {
-    let mut out = all_rows(cfg, st);
+    let mut out = all_rows_at(cfg, st, util::now());
     if !include_hidden {
         out.retain(|r| !r.acc.hidden);
     }
     out
 }
 
+pub fn account_views<'a>(
+    cfg: &'a Config,
+    st: &'a State,
+    include_hidden: bool,
+    now: i64,
+) -> Vec<AccountView<'a>> {
+    all_rows_at(cfg, st, now)
+        .into_iter()
+        .filter(|r| include_hidden || !r.acc.hidden)
+        .map(|r| {
+            let offline = r.offline();
+            let usable = r.usable();
+            AccountView {
+                acc: r.acc,
+                st: r.st,
+                in_app: r.in_app,
+                snap: r.snap,
+                offline,
+                usable,
+            }
+        })
+        .collect()
+}
+
 pub fn hidden_count(cfg: &Config, st: &State) -> usize {
-    all_rows(cfg, st).iter().filter(|r| r.acc.hidden).count()
+    all_rows_at(cfg, st, util::now())
+        .iter()
+        .filter(|r| r.acc.hidden)
+        .count()
+}
+
+pub fn hidden_account_count(cfg: &Config, st: &State) -> usize {
+    hidden_count(cfg, st)
 }
 
 struct Paint(bool);

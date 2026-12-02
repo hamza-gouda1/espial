@@ -6,6 +6,7 @@ mod codex;
 mod config;
 mod display;
 mod keyring;
+mod mcp;
 mod poll;
 mod state;
 mod util;
@@ -41,6 +42,7 @@ USAGE
 
   espial daemon [--interval SECS]   keep checking in the foreground (default 300 s)
   espial service [--install]        print or install the systemd user service
+  espial mcp [--allow-live] [--live-cooldown SECS] [--no-audit] [--print-config]
 
 Every account you add gets its own separate login, so your apps are never
 signed out. Codex and Claude logins are made by the official `codex` and
@@ -103,6 +105,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "config" => cmd_config(rest),
         "daemon" => cmd_daemon(rest),
         "service" => cmd_service(rest),
+        "mcp" => cmd_mcp(rest),
         other => Err(format!("unknown command '{other}' (see `espial help`)")),
     }
 }
@@ -714,6 +717,44 @@ fn cmd_service(rest: &[String]) -> Result<(), String> {
         util::tilde(&path)
     );
     Ok(())
+}
+
+fn cmd_mcp(rest: &[String]) -> Result<(), String> {
+    let a = parse_args(
+        rest,
+        &["--live-cooldown"],
+        &["--allow-live", "--no-audit", "--print-config"],
+    )?;
+    if !a.pos.is_empty() {
+        return Err(format!(
+            "unexpected argument '{}' (see `espial help`)",
+            a.pos[0]
+        ));
+    }
+    let cooldown = match a.value("--live-cooldown") {
+        Some(v) => {
+            let secs = v
+                .parse::<u64>()
+                .map_err(|_| format!("bad --live-cooldown '{v}'"))?;
+            if secs < mcp::MIN_LIVE_COOLDOWN_SECS {
+                return Err(format!(
+                    "--live-cooldown must be at least {} seconds",
+                    mcp::MIN_LIVE_COOLDOWN_SECS
+                ));
+            }
+            secs
+        }
+        None => mcp::DEFAULT_LIVE_COOLDOWN_SECS,
+    };
+    if a.has(&["--print-config"]) {
+        mcp::print_config();
+        return Ok(());
+    }
+    mcp::serve(mcp::Options {
+        allow_live: a.has(&["--allow-live"]),
+        live_cooldown_secs: cooldown,
+        audit_log: !a.has(&["--no-audit"]),
+    })
 }
 
 #[cfg(test)]
