@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.espial" path="/org/gnome/shell/extensions/espial/">
+    <key name="panel-position" type="s">
+      <default>'center'</default>
+      <summary>Top bar position</summary>
+      <description>Where to place the indicator in the top panel: left, center, or right.</description>
+    </key>
+    <key name="panel-style" type="s">
+      <default>'both'</default>
+      <summary>Top bar display style</summary>
+      <description>How to display quota in the top bar: both (5h/week), min, dots, or icon.</description>
+    </key>
+    <key name="show-panel-resets" type="b">
+      <default>true</default>
+      <summary>Show free resets badge in top bar</summary>
+    </key>
+    <key name="show-pace-ticks" type="b">
+      <default>true</default>
+      <summary>Show even-pace markers on bars</summary>
+    </key>
+    <key name="notifications-enabled" type="b">
+      <default>true</default>
+      <summary>Desktop notifications</summary>
+    </key>
+    <key name="notify-low-quota" type="b">
+      <default>true</default>
+      <summary>Notify when quota is low or empty</summary>
+    </key>
+    <key name="notify-resets" type="b">
+      <default>true</default>
+      <summary>Notify on quota resets and expiring free resets</summary>
+    </key>
+    <key name="notify-auth" type="b">
+      <default>true</default>
+      <summary>Notify when an account needs signing in</summary>
+    </key>
+    <key name="menu-max-height" type="i">
+      <default>620</default>
+      <range min="360" max="1000"/>
+      <summary>Maximum scroll height of the popup menu</summary>
+    </key>
+  </schema>
+</schemalist>
