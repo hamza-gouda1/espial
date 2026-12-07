@@ -216,6 +216,7 @@ class QuotaIndicator extends PanelMenu.Button {
         this._scrollIdleId = 0;
         this._uiTickTimer = 0;
         this._resetTimer = 0;
+        this._hasMenuData = false;
 
         // Top bar layout
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box esp-panel'});
@@ -258,6 +259,7 @@ class QuotaIndicator extends PanelMenu.Button {
         this._setupMonitors();
         this._syncTheme();
         this._renderPanel();
+        this._renderMenu();
         this.refresh(false);
     }
 
@@ -578,7 +580,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _render() {
         this._renderPanel();
-        if (this.menu.isOpen)
+        if (this.menu.isOpen || this.menu.isEmpty() || (!this._hasMenuData && (this._data !== null || this._failure !== null)))
             this._renderMenu();
     }
 
@@ -713,6 +715,8 @@ class QuotaIndicator extends PanelMenu.Button {
     _renderMenu() {
         const sameView = this._lastRenderedView === this._view;
         this._lastRenderedView = this._view;
+        if (this._data !== null || this._failure !== null)
+            this._hasMenuData = true;
         const vadj = (sameView && this._scroll) ? (this._scroll.vadjustment ?? this._scroll.vscroll?.adjustment) : null;
         const scrolled = vadj?.value ?? 0;
         this._inner?.destroy();
@@ -1388,7 +1392,7 @@ class QuotaIndicator extends PanelMenu.Button {
         if (this.menu.isOpen && this._view !== 'settings')
             this._renderMenu();
 
-        this._run([hidden ? 'hide' : 'show', acc.id], (ok, _out, err) => {
+        this._run([hidden ? 'hide' : 'show', '--', acc.id], (ok, _out, err) => {
             if (!ok) {
                 acc.hidden = prevHidden;
                 if (this._data)

@@ -45,4 +45,11 @@ timeout -k 5 30 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no
 timeout -k 5 75 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
     ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" bash -c "$inner" > "$out/outer.log" 2>&1
 grep -E "ESPIAL-TEST|JS ERROR|JS WARNING" "$out/shell.log" | cut -c1-600
+if grep -qE "JS ERROR|JS WARNING|ESPIAL-TEST ERROR" "$out/shell.log"; then
+    exit 1
+fi
+if ! grep -q "ESPIAL-TEST menu-open: true" "$out/shell.log" || ! grep -q "ESPIAL-TEST done" "$out/shell.log"; then
+    echo "ESPIAL-TEST ERROR: missing expected test markers in shell.log" >&2
+    exit 1
+fi
 ls "$out"/*.png 2>/dev/null

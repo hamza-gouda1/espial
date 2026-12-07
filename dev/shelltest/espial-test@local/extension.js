@@ -67,7 +67,11 @@ export default class extends Extension {
             console.log(`ESPIAL-TEST panel: ${texts(ind).join(' | ')}`);
             ind.menu.open(false);
             later(1500, () => {
-                console.log(`ESPIAL-TEST menu: ${texts(ind.menu.box).join(' | ')}`);
+                const menuTexts = texts(ind.menu.box);
+                console.log(`ESPIAL-TEST menu-open: ${ind.menu.isOpen}`);
+                console.log(`ESPIAL-TEST menu: ${menuTexts.join(' | ')}`);
+                if (!ind.menu.isOpen || !menuTexts.length)
+                    console.log('ESPIAL-TEST ERROR: menu did not open or rendered empty');
                 shot(`${out}/menu.png`, () => {
                     if (openSettings) {
                         const gear = findActors(ind.menu.box, 'esp-settings-btn')[0];
