@@ -2,6 +2,19 @@
 
 All notable changes to **Espial** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`espial doctor [--json]`**: Local diagnostic check suite covering `config.json` / `state.json` permissions, provider CLI availability, systemd user daemon state, and GNOME Shell extension installation.
+- **Preferences Daemon & MCP Controls (`prefs.js`)**: Added `systemd --user` status/restart controls, one-click MCP JSON config copy button (`espial mcp --print-config`), `menu-max-height` spin row, and missing-binary setup guidance.
+- **CLI & Packaging Tests**: Added `tests/cli_integration.rs`, expanded `tests/mcp_stdio.rs` and `tests/test_install.sh`, and added `--ego` extension bundle support (omitting `gschemas.compiled`) in `dev/release_archive.py`.
+
+### Security & Hardening
+- **Private I/O, Locking & Provider Safety**: Hardened `write_private` (`O_CREAT | O_EXCL` + parent directory `fsync`), `0700` espial-owned directory validation, exclusive `config.lock` coordination, corrupt `state.json` backup recovery (`.corrupt`), bounded `codex` / `secret-tool` timeouts, Antigravity UID/`max_redirects(0)` checks, strict finite-number & ISO-8601 validation, and `history.jsonl` size compaction.
+- **MCP Hardening**: Switched `espial mcp` to non-locking `Config::load_readonly()` and non-mutating `--allow-live` polling, enforced monotonic clock rate limiting and cooldowns, gated `structuredContent` on protocol `2025-06-18`, emitted pure JSON on `--print-config`, and expanded sanitization against OSC/bidi/zero-width sequences and JSON-escaped secret fields.
+- **Extension & Preferences Safety**: Disabled Pango markup parsing (`use_markup: false`) across Adwaita rows/toasts/dialogs, added revert-loop guards and subprocess cleanup on window close, added GNOME 45–49 menu/header compatibility guards, and added `Adw.AlertDialog` fallback.
+- **CI, SLSA & Installers**: Enforced `--locked` builds, added Rust MSRV (`1.89`) and Python CodeQL coverage, SHA-pinned GitHub Actions with `persist-credentials: false`, bound release checkouts to `refs/tags/...` with `--remap-path-prefix`, and fixed degraded-session detection and staged extension installation in `install.sh` / `uninstall.sh`.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

@@ -11,7 +11,7 @@
   <a href="https://github.com/hamza-gouda1/espial/actions/workflows/codeql.yml"><img src="https://github.com/hamza-gouda1/espial/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
   <a href="https://github.com/hamza-gouda1/espial/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/espial?color=8E2A44&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/GNOME-45--49-8E2A44" alt="GNOME 45–49">
-  <img src="https://img.shields.io/badge/CLI%20%26%20Daemon-Rust-C9AE86" alt="CLI and Daemon in Rust">
+  <img src="https://img.shields.io/badge/Rust-1.89%2B-C9AE86" alt="MSRV Rust 1.89+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
 </p>
 
@@ -71,14 +71,14 @@ Antigravity exposes two pools (**Gemini** and **Claude/GPT**). Only **Gemini** i
 ```text
 espial.service (systemd) ──▶ state.lock + std::thread::scope pollers ──▶ state.json (0600)
                                                                               │
-                                                                 Gio.FileMonitor (no polling)
+                                                                 Gio.FileMonitor (event-driven)
                                                                               ▼
                                                         GNOME Shell top bar + GTK 4 Preferences
 ```
 
-- **Minimal Rust footprint:** ~2.1 MB stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` over pure-Rust `rustls`) — no async runtime and no OpenSSL system linkage.
-- **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock`, fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
-- **Zero-polling Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
+- **Minimal Rust footprint:** ~2.1 MiB (~2.2 MB) stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` with `rustls` + `ring`) — no async runtime and no OpenSSL system linkage.
+- **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock` (paired with `config.lock` for config mutations), fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
+- **Event-driven Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes rather than polling; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
 - **Agent-native MCP server (`espial mcp`):** Zero-dependency read-only stdio JSON-RPC 2.0 server with strict input schemas, bounded framing, rate limiting, and secret/PII redaction ([docs/AGENT_API.md](docs/AGENT_API.md)).
 - **Defense in depth:** Isolated `0700` account directories, `0600` atomic `fsync` + `rename` writes, GNOME Keyring API-key storage, and `NoNewPrivileges=yes` on the systemd user unit.
 
@@ -107,7 +107,7 @@ Full tool schemas and threat model: [docs/AGENT_API.md](docs/AGENT_API.md).
 
 ## Installation
 
-Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecret-tools`, if using Z.ai keys), and Rust (`cargo`) when building from source.
+Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecret-tools`, if using Z.ai keys), plus Rust `>= 1.89` (`cargo`) and a C compiler (`gcc`, needed to compile `ring`) when building from source.
 
 ### Option 1: Verified release archives
 
@@ -125,8 +125,9 @@ Then either unpack the source tarball and run `./install.sh`, or install the pre
 tar -xzf espial-0.2.0-x86_64-linux-gnu.tar.gz
 install -Dm755 espial-0.2.0-x86_64-linux-gnu/espial ~/.local/bin/espial
 gnome-extensions install --force espial@hamza-gouda-0.2.0.shell-extension.zip
+gnome-extensions enable espial@hamza-gouda
 ~/.local/bin/espial service --install
-systemctl --user daemon-reload && systemctl --user enable --now espial.service
+systemctl --user daemon-reload && systemctl --user enable --now espial.service && systemctl --user restart espial.service
 ```
 
 ### Option 2: Build from source
@@ -158,13 +159,14 @@ espial add                     guided setup (service + name)
 espial add codex  <name> [--label "Shown name"] [--device]
 espial add claude <name> [--label "Shown name"]
 espial add zai    <name> [--label "Shown name"]
-espial login <id>              sign in again after an expired session
+espial login <id> [--device]   sign an account in again after an expired session
 espial list                    list accounts, state, and login storage
 espial rename <id> "Label"     rename an account
 espial hide <id|service>       hide an account or service (e.g. glm)
 espial show <id|service>       show a hidden account or service
 espial remove <id>             remove an account
 espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
+espial doctor [--json]         verify config, permissions, providers, daemon, and extension
 
 espial daemon [--interval 300] run background polling loop
 espial service [--install]     print or install systemd user unit
@@ -174,9 +176,10 @@ espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
 
 ## Files & Privacy
 
-- `~/.config/espial/config.json` — account list, visibility flags, and settings (mode `0600`)
+- `~/.config/espial/config.json` — account list, visibility flags, settings, and Antigravity `account_key` metadata (mode `0600`; no API keys or OAuth tokens)
 - `~/.local/share/espial/accounts/<id>/` — isolated Codex/Claude login directories (mode `0700`)
-- `~/.local/share/espial/state.json`, `history.jsonl`, & `mcp-audit.jsonl` — latest snapshots, usage change history, and optional MCP call audit log (mode `0600`, numbers only — no emails or tokens)
+- `~/.local/share/espial/state.json` — latest cached quota snapshots (mode `0600`; omitted emails/tokens in `espial --json` and `espial mcp` responses)
+- `~/.local/share/espial/history.jsonl` & `mcp-audit.jsonl` — usage change history and optional MCP audit log (mode `0600`; numeric usage/event records with no raw tokens or emails)
 - Z.ai API keys — stored in GNOME Keyring (`service=espial`, `account=<id>`)
 
 ## Development & Testing
@@ -185,7 +188,7 @@ espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
 ./dev/check.sh
 ```
 
-Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (35 unit tests + 2 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
+Runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` (49 unit tests + 2 CLI integration tests + 3 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), Python syntax & reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
 
 See [docs/RELEASE_CHECKS.md](docs/RELEASE_CHECKS.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 

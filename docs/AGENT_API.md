@@ -4,13 +4,27 @@ Espial exposes a built-in, read-only-by-default **Model Context Protocol (MCP)**
 
 ## Client setup
 
-Print a ready-to-paste MCP client configuration snippet (works with Claude Code, Codex, Cursor, Antigravity, and other stdio MCP clients):
+Print pure JSON client config to `stdout` with `espial mcp --print-config` (or copy it from **AI Agents (MCP)** inside Espial Preferences):
 
 ```bash
 espial mcp --print-config
 ```
 
-Example configuration (`mcpServers.espial`):
+### Claude Code
+
+```bash
+claude mcp add --transport stdio espial -- "$HOME/.local/bin/espial" mcp
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.espial]
+command = "/home/<user>/.local/bin/espial"
+args = ["mcp"]
+```
+
+### Cursor / VS Code / Zed / Antigravity (`mcpServers` JSON)
 
 ```json
 {
@@ -65,14 +79,16 @@ All four tools declare `readOnlyHint: true`, `destructiveHint: false`, and stric
 {"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"espial://alerts"}}
 ```
 
+`initialize` negotiates `2025-06-18` (default) or `2024-11-05` (`structuredContent` is included on tool results only when `2025-06-18` is negotiated).
+
 ## Security & threat model
 
 Espial treats MCP clients and tool arguments as untrusted input while protecting local provider credentials and preventing abuse:
 
-1. **Read-only by construction:** No MCP tool or resource can add, remove, hide, rename, login, or modify `config.json`, `state.json`, or keyring items.
+1. **Read-only by construction:** `espial mcp` loads configuration via `Config::load_readonly()` without acquiring `config.lock` or writing `config.json`. No MCP tool or resource can add, remove, hide, rename, login, or modify `config.json` or keyring items.
 2. **Zero credential access in default mode:** In cache-only mode (`espial mcp`), Espial never touches `secret-tool`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or external network sockets.
-3. **Live-polling guardrails:** Opt-in `--allow-live` enforces a `>= 30s` server-side cooldown (`source: "cache_cooldown"` if called early) and calls `poll::poll` with `force = false`, respecting `state.lock` and the 15-minute provider rate-limit backoff.
-4. **Bounded I/O & rate limiting:** Requests over `65,536` bytes are drained without unbounded buffering and rejected (`-32600`); `history.jsonl` reads are capped at the newest `2 MiB` (`truncated: true`); `tools/call` + `resources/read` are capped at `60` calls per rolling 60-second window (`-32000`).
+3. **Live-polling guardrails:** Opt-in `--allow-live` uses a monotonic clock (`Instant`) for its `>= 30s` server-side cooldown (`source: "cache_cooldown"` if called early) and invokes `poll::poll` with `PollOptions { persist_discovered: false, .. }`, respecting `state.lock`, the 15-minute provider rate-limit backoff, and non-mutating config isolation.
+4. **Bounded I/O & rate limiting:** Requests over `65,536` bytes are drained without unbounded buffering and rejected (`-32600`); invalid JSON-RPC `id` types and non-UTF-8 lines return standard JSON-RPC errors without terminating the loop; `history.jsonl` reads are capped at the newest `2 MiB` (`truncated: true`); `tools/call` + `resources/read` are capped at `60` calls per monotonic rolling 60-second window (`-32000`).
 5. **Strict schema allowlisting:** Unknown fields (`-32602`), invalid `account_id` characters (path traversal/injection prevention), unknown providers, and out-of-range numbers are rejected before any work happens.
-6. **Output sanitization:** `email`, `account_key`, and `home` are omitted from MCP responses. All labels, details, and error strings are stripped of ANSI escape sequences and control characters, scrubbed of emails (`[redacted-email]`), bearer tokens / `sk-` keys / JWTs (`[redacted]`), and home/account paths (`~/...` or `[path]`), and bounded in length.
-7. **Lifecycle & audit trail:** Requests before `initialize` (other than `ping`) are rejected (`-32002`). Tool/resource invocations append PII-free JSON lines (`ts`, `method`, `target`, `outcome`) to `~/.local/share/espial/mcp-audit.jsonl` (`0600`), unless `--no-audit` is passed.
+6. **Output sanitization:** `email`, `account_key`, and `home` are omitted from MCP responses. All labels, details, and error strings are stripped of CSI/OSC ANSI escape sequences, bidi overrides, zero-width characters, and control characters, scrubbed of emails (`[redacted-email]`), bearer tokens / `sk-` keys / JSON secret fields / JWTs (`[redacted]`), and home/account paths (`~/...` or `[path]`), and bounded in length.
+7. **Lifecycle & audit trail:** Requests before `initialize` (other than `ping`) are rejected (`-32002`). Tool/resource invocations append bounded, sanitized, PII-free JSON lines (`ts`, `method`, `target`, `outcome`) to `~/.local/share/espial/mcp-audit.jsonl` (`0600`), unless `--no-audit` is passed.

@@ -1,3 +1,5 @@
+# Copyright (C) Hamza Gouda
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: Bug report
 description: Something in Espial does not work, crashes, or shows wrong quota data
 labels: [bug]
@@ -8,6 +10,7 @@ body:
       label: Component
       options:
         - CLI / Daemon
+        - MCP Server
         - GNOME Shell Extension
         - GTK 4 Preferences
         - Installer / systemd
@@ -19,7 +22,7 @@ body:
     attributes:
       label: Environment
       description: "`espial --version`, distro, GNOME Shell version, session type (`echo $XDG_SESSION_TYPE`), install method"
-      placeholder: "espial 0.1.0, Ubuntu 24.04, GNOME Shell 46.0, wayland, ./install.sh"
+      placeholder: "espial 0.2.0, Ubuntu 24.04, GNOME Shell 46.0, wayland, ./install.sh"
     validations:
       required: true
   - type: textarea
@@ -32,5 +35,5 @@ body:
     id: diagnostics
     attributes:
       label: Sanitized diagnostics
-      description: "Output of `espial --json --cached --all` (contains no tokens or emails), `journalctl --user -u espial -n 50 --no-pager`, and relevant `gnome-shell` journal errors"
+      description: "Output of `espial doctor --json` and `espial --json --cached --all` (strip any sensitive values), `journalctl --user -u espial -n 50 --no-pager`, and relevant `gnome-shell` journal errors"
       render: text
