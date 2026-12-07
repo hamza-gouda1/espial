@@ -4,18 +4,21 @@
 
 use crate::config::{Config, Provider};
 use crate::display::{self, AccountView};
-use crate::poll;
+use crate::poll::{self, PollOptions};
 use crate::state::{PerkKind, Snapshot, State};
 use crate::util;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::Instant;
 
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_HISTORY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AUDIT_BYTES: u64 = 2 * 1024 * 1024;
+const AUDIT_KEEP_BYTES: u64 = 1024 * 1024;
 const MAX_CALLS_PER_MINUTE: usize = 60;
 pub const MIN_LIVE_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_LIVE_COOLDOWN_SECS: u64 = 60;
@@ -68,8 +71,8 @@ pub fn print_config() {
         "{}",
         serde_json::to_string_pretty(&snippet).unwrap_or_default()
     );
-    println!("\n# Cache-only by default. To allow cooldown-guarded live polling from agents, use:");
-    println!("#   \"args\": [\"mcp\", \"--allow-live\", \"--live-cooldown\", \"60\"]");
+    eprintln!("# Cache-only by default. To allow cooldown-guarded live polling from agents, use:");
+    eprintln!("#   \"args\": [\"mcp\", \"--allow-live\", \"--live-cooldown\", \"60\"]");
 }
 
 pub fn serve(opts: Options) -> Result<(), String> {
@@ -86,6 +89,7 @@ fn serve_io<R: BufRead, W: Write>(
     opts: Options,
 ) -> Result<(), String> {
     let mut server = Server::new(opts);
+    let started = Instant::now();
     loop {
         match read_bounded_line(reader, MAX_REQUEST_BYTES) {
             Ok(None) => break,
@@ -93,7 +97,8 @@ fn serve_io<R: BufRead, W: Write>(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(resp) = server.handle_raw_line(&line, util::now()) {
+                let mono_now = started.elapsed().as_secs();
+                if let Some(resp) = server.handle_raw_line(&line, util::now(), mono_now) {
                     write_json_line(writer, &resp).map_err(|e| e.to_string())?;
                 }
             }
@@ -105,6 +110,10 @@ fn serve_io<R: BufRead, W: Write>(
                 );
                 write_json_line(writer, &resp).map_err(|e| e.to_string())?;
             }
+            Err(LineReadError::InvalidUtf8) => {
+                let resp = jsonrpc_error(Value::Null, ERR_PARSE, "invalid UTF-8");
+                write_json_line(writer, &resp).map_err(|e| e.to_string())?;
+            }
             Err(LineReadError::Io(e)) => return Err(format!("reading stdin: {e}")),
         }
     }
@@ -114,6 +123,7 @@ fn serve_io<R: BufRead, W: Write>(
 #[derive(Debug)]
 enum LineReadError {
     TooLong,
+    InvalidUtf8,
     Io(io::Error),
 }
 
@@ -134,9 +144,9 @@ fn read_bounded_line<R: BufRead>(
             if buf.is_empty() {
                 return Ok(None);
             }
-            return String::from_utf8(buf).map(Some).map_err(|_| {
-                LineReadError::Io(io::Error::new(io::ErrorKind::InvalidData, "utf8"))
-            });
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| LineReadError::InvalidUtf8);
         }
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             if !too_long {
@@ -153,9 +163,9 @@ fn read_bounded_line<R: BufRead>(
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            return String::from_utf8(buf).map(Some).map_err(|_| {
-                LineReadError::Io(io::Error::new(io::ErrorKind::InvalidData, "utf8"))
-            });
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| LineReadError::InvalidUtf8);
         }
         if !too_long {
             if buf.len() + avail.len() > max_bytes {
@@ -177,7 +187,7 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
 }
 
 struct RateLimiter {
-    calls: VecDeque<i64>,
+    calls: VecDeque<u64>,
     max_per_min: usize,
 }
 
@@ -189,9 +199,9 @@ impl RateLimiter {
         }
     }
 
-    fn allow(&mut self, now: i64) -> bool {
+    fn allow(&mut self, mono_now: u64) -> bool {
         while let Some(&oldest) = self.calls.front() {
-            if now - oldest >= 60 {
+            if mono_now.saturating_sub(oldest) >= 60 {
                 self.calls.pop_front();
             } else {
                 break;
@@ -200,15 +210,24 @@ impl RateLimiter {
         if self.calls.len() >= self.max_per_min {
             return false;
         }
-        self.calls.push_back(now);
+        self.calls.push_back(mono_now);
         true
+    }
+}
+
+fn is_valid_rpc_id(v: &Value) -> bool {
+    match v {
+        Value::String(_) => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
     }
 }
 
 struct Server {
     opts: Options,
     initialized: bool,
-    last_live_poll_at: Option<i64>,
+    negotiated_protocol: &'static str,
+    last_live_poll_mono: Option<u64>,
     limiter: RateLimiter,
 }
 
@@ -218,20 +237,21 @@ impl Server {
         Self {
             opts,
             initialized: false,
-            last_live_poll_at: None,
+            negotiated_protocol: DEFAULT_PROTOCOL_VERSION,
+            last_live_poll_mono: None,
             limiter: RateLimiter::new(MAX_CALLS_PER_MINUTE),
         }
     }
 
-    fn handle_raw_line(&mut self, line: &str, now: i64) -> Option<Value> {
+    fn handle_raw_line(&mut self, line: &str, wall_now: i64, mono_now: u64) -> Option<Value> {
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => return Some(jsonrpc_error(Value::Null, ERR_PARSE, "invalid JSON")),
         };
-        self.handle_message(req, now)
+        self.handle_message(req, wall_now, mono_now)
     }
 
-    fn handle_message(&mut self, msg: Value, now: i64) -> Option<Value> {
+    fn handle_message(&mut self, msg: Value, wall_now: i64, mono_now: u64) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
             return Some(jsonrpc_error(
                 Value::Null,
@@ -239,17 +259,32 @@ impl Server {
                 "JSON-RPC message must be an object",
             ));
         };
-        let id = obj.get("id").cloned();
+        let raw_id = obj.get("id");
+        if let Some(id_val) = raw_id {
+            if !is_valid_rpc_id(id_val) {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "request id must be a string or integer",
+                ));
+            }
+        }
+        let id = raw_id.cloned();
         let is_notification = id.is_none();
 
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return id.map(|req_id| {
-                jsonrpc_error(req_id, ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\"")
-            });
+            return Some(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                ERR_INVALID_REQUEST,
+                "jsonrpc must be \"2.0\"",
+            ));
         }
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return id
-                .map(|req_id| jsonrpc_error(req_id, ERR_INVALID_REQUEST, "missing method string"));
+            return Some(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                ERR_INVALID_REQUEST,
+                "missing method string",
+            ));
         };
 
         if is_notification {
@@ -274,27 +309,27 @@ impl Server {
                 json!({ "tools": tool_definitions(self.opts.allow_live) }),
             ),
             "tools/call" => {
-                if !self.limiter.allow(now) {
-                    self.write_audit(now, "tools/call", "rate_limit", "denied");
+                if !self.limiter.allow(mono_now) {
+                    self.write_audit(wall_now, "tools/call", "rate_limit", "denied");
                     return Some(jsonrpc_error(
                         req_id,
                         ERR_RATE_LIMITED,
                         "rate limit exceeded; retry shortly",
                     ));
                 }
-                self.handle_tools_call(req_id, &params, now)
+                self.handle_tools_call(req_id, &params, wall_now, mono_now)
             }
             "resources/list" => jsonrpc_ok(req_id, json!({ "resources": resource_definitions() })),
             "resources/read" => {
-                if !self.limiter.allow(now) {
-                    self.write_audit(now, "resources/read", "rate_limit", "denied");
+                if !self.limiter.allow(mono_now) {
+                    self.write_audit(wall_now, "resources/read", "rate_limit", "denied");
                     return Some(jsonrpc_error(
                         req_id,
                         ERR_RATE_LIMITED,
                         "rate limit exceeded; retry shortly",
                     ));
                 }
-                self.handle_resources_read(req_id, &params, now)
+                self.handle_resources_read(req_id, &params, wall_now)
             }
             _ => jsonrpc_error(
                 req_id,
@@ -306,15 +341,19 @@ impl Server {
     }
 
     fn handle_initialize(&mut self, id: Value, params: &Value) -> Value {
+        if !params.is_null() && !params.is_object() {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, "params must be an object");
+        }
         let requested = params
             .get("protocolVersion")
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-        let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
-            requested
-        } else {
-            DEFAULT_PROTOCOL_VERSION
-        };
+        let negotiated = SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|&v| v == requested)
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        self.negotiated_protocol = negotiated;
         self.initialized = true;
         jsonrpc_ok(
             id,
@@ -332,10 +371,19 @@ impl Server {
         )
     }
 
-    fn handle_tools_call(&mut self, id: Value, params: &Value, now: i64) -> Value {
+    fn handle_tools_call(
+        &mut self,
+        id: Value,
+        params: &Value,
+        wall_now: i64,
+        mono_now: u64,
+    ) -> Value {
         let Some(p) = params.as_object() else {
             return jsonrpc_error(id, ERR_INVALID_PARAMS, "params must be an object");
         };
+        if let Err(InvalidParam(msg)) = reject_unknown_keys(p, &["name", "arguments"]) {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, &msg);
+        }
         let Some(name) = p.get("name").and_then(Value::as_str) else {
             return jsonrpc_error(id, ERR_INVALID_PARAMS, "missing tool name");
         };
@@ -346,12 +394,12 @@ impl Server {
         };
 
         let result = match name {
-            "get_quota" => self.tool_get_quota(&args, now),
-            "recommend_account" => self.tool_recommend_account(&args, now),
-            "get_alerts" => self.tool_get_alerts(&args, now),
-            "get_quota_history" => self.tool_get_quota_history(&args, now),
+            "get_quota" => self.tool_get_quota(&args, wall_now, mono_now),
+            "recommend_account" => self.tool_recommend_account(&args, wall_now),
+            "get_alerts" => self.tool_get_alerts(&args, wall_now),
+            "get_quota_history" => self.tool_get_quota_history(&args, wall_now),
             _ => {
-                self.write_audit(now, "tools/call", name, "unknown_tool");
+                self.write_audit(wall_now, "tools/call", name, "unknown_tool");
                 return jsonrpc_error(
                     id,
                     ERR_INVALID_PARAMS,
@@ -362,19 +410,19 @@ impl Server {
 
         match result {
             Ok(Outcome::Ok(payload)) => {
-                self.write_audit(now, "tools/call", name, "ok");
+                self.write_audit(wall_now, "tools/call", name, "ok");
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                jsonrpc_ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": payload,
-                        "isError": false
-                    }),
-                )
+                let mut res = json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                });
+                if self.negotiated_protocol == "2025-06-18" {
+                    res["structuredContent"] = payload;
+                }
+                jsonrpc_ok(id, res)
             }
             Ok(Outcome::ToolError(msg)) => {
-                self.write_audit(now, "tools/call", name, "tool_error");
+                self.write_audit(wall_now, "tools/call", name, "tool_error");
                 jsonrpc_ok(
                     id,
                     json!({
@@ -384,27 +432,33 @@ impl Server {
                 )
             }
             Err(InvalidParam(msg)) => {
-                self.write_audit(now, "tools/call", name, "invalid_params");
+                self.write_audit(wall_now, "tools/call", name, "invalid_params");
                 jsonrpc_error(id, ERR_INVALID_PARAMS, &msg)
             }
         }
     }
 
-    fn handle_resources_read(&mut self, id: Value, params: &Value, now: i64) -> Value {
-        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+    fn handle_resources_read(&mut self, id: Value, params: &Value, wall_now: i64) -> Value {
+        let Some(p) = params.as_object() else {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, "params must be an object");
+        };
+        if let Err(InvalidParam(msg)) = reject_unknown_keys(p, &["uri"]) {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, &msg);
+        }
+        let Some(uri) = p.get("uri").and_then(Value::as_str) else {
             return jsonrpc_error(id, ERR_INVALID_PARAMS, "missing resource uri");
         };
-        let cfg = match Config::load() {
+        let cfg = match Config::load_readonly() {
             Ok(c) => c,
             Err(e) => {
-                self.write_audit(now, "resources/read", uri, "config_error");
+                self.write_audit(wall_now, "resources/read", uri, "config_error");
                 return jsonrpc_error(id, -32603, &sanitize_error(&e));
             }
         };
         let st = State::load();
         let data = match uri {
             "espial://quota/current" => {
-                self.write_audit(now, "resources/read", uri, "ok");
+                self.write_audit(wall_now, "resources/read", uri, "ok");
                 build_quota_payload(
                     &cfg,
                     &st,
@@ -414,15 +468,15 @@ impl Server {
                     "cache",
                     None,
                     self.opts.allow_live,
-                    now,
+                    wall_now,
                 )
             }
             "espial://alerts" => {
-                self.write_audit(now, "resources/read", uri, "ok");
-                build_alerts_payload(&cfg, &st, 15.0, 24, false, now)
+                self.write_audit(wall_now, "resources/read", uri, "ok");
+                build_alerts_payload(&cfg, &st, 15.0, 24, false, wall_now)
             }
             _ => {
-                self.write_audit(now, "resources/read", uri, "unknown_uri");
+                self.write_audit(wall_now, "resources/read", uri, "unknown_uri");
                 return jsonrpc_error(
                     id,
                     ERR_INVALID_PARAMS,
@@ -446,7 +500,8 @@ impl Server {
     fn tool_get_quota(
         &mut self,
         args: &Map<String, Value>,
-        now: i64,
+        wall_now: i64,
+        mono_now: u64,
     ) -> Result<Outcome, InvalidParam> {
         reject_unknown_keys(args, &["provider", "account_id", "include_hidden", "live"])?;
         let provider = opt_provider(args, "provider")?;
@@ -460,25 +515,38 @@ impl Server {
             ));
         }
 
-        let cfg = Config::load().map_err(|e| InvalidParam(sanitize_error(&e)))?;
+        let cfg = Config::load_readonly().map_err(|e| InvalidParam(sanitize_error(&e)))?;
         let mut st = State::load();
         let mut source = "cache";
         let mut cooldown_remaining: Option<i64> = None;
 
-        if live {
-            let cooldown = self.opts.live_cooldown_secs as i64;
-            if let Some(last) = self.last_live_poll_at {
-                let elapsed = now - last;
-                if elapsed >= 0 && elapsed < cooldown {
+        let target_is_hidden = account_id
+            .as_deref()
+            .is_some_and(|id| cfg.find(id).is_some_and(|a| a.hidden));
+
+        if live && !(target_is_hidden && !include_hidden) {
+            let cooldown = self.opts.live_cooldown_secs;
+            if let Some(last) = self.last_live_poll_mono {
+                let elapsed = mono_now.saturating_sub(last);
+                if elapsed < cooldown {
                     source = "cache_cooldown";
-                    cooldown_remaining = Some(cooldown - elapsed);
+                    cooldown_remaining = Some((cooldown - elapsed) as i64);
                 }
             }
             if source != "cache_cooldown" {
-                match poll::poll(&cfg, false, account_id.as_deref()) {
+                self.last_live_poll_mono = Some(mono_now);
+                match poll::poll_with_options(
+                    &cfg,
+                    PollOptions {
+                        force: false,
+                        only: account_id.as_deref(),
+                        non_blocking_lock: true,
+                        quiet_lock_wait: true,
+                        allow_config_mutation: false,
+                    },
+                ) {
                     Ok(fresh) => {
                         st = fresh;
-                        self.last_live_poll_at = Some(now);
                         source = "live";
                     }
                     Err(e) => {
@@ -500,7 +568,7 @@ impl Server {
             source,
             cooldown_remaining,
             self.opts.allow_live,
-            now,
+            wall_now,
         );
         Ok(Outcome::Ok(payload))
     }
@@ -515,7 +583,7 @@ impl Server {
         let min_headroom = opt_f64_range(args, "min_headroom_pct", 0.0, 100.0)?.unwrap_or(15.0);
         let include_offline = opt_bool(args, "include_offline")?.unwrap_or(true);
 
-        let cfg = Config::load().map_err(|e| InvalidParam(sanitize_error(&e)))?;
+        let cfg = Config::load_readonly().map_err(|e| InvalidParam(sanitize_error(&e)))?;
         let st = State::load();
         Ok(Outcome::Ok(build_recommend_payload(
             &cfg,
@@ -544,7 +612,7 @@ impl Server {
         let expiring_hours = opt_i64_range(args, "expiring_within_hours", 1, 168)?.unwrap_or(24);
         let include_hidden = opt_bool(args, "include_hidden")?.unwrap_or(false);
 
-        let cfg = Config::load().map_err(|e| InvalidParam(sanitize_error(&e)))?;
+        let cfg = Config::load_readonly().map_err(|e| InvalidParam(sanitize_error(&e)))?;
         let st = State::load();
         Ok(Outcome::Ok(build_alerts_payload(
             &cfg,
@@ -567,7 +635,7 @@ impl Server {
         let hours = opt_i64_range(args, "hours", 1, 168)?.unwrap_or(24);
         let limit = opt_i64_range(args, "limit", 1, 200)?.unwrap_or(50) as usize;
 
-        let cfg = Config::load().map_err(|e| InvalidParam(sanitize_error(&e)))?;
+        let cfg = Config::load_readonly().map_err(|e| InvalidParam(sanitize_error(&e)))?;
         let history_path = util::data_dir().join("history.jsonl");
         Ok(Outcome::Ok(build_history_payload(
             &cfg,
@@ -588,6 +656,7 @@ impl Server {
         if util::mkdir_private(&dir).is_err() {
             return;
         }
+        let audit_path = dir.join("mcp-audit.jsonl");
         let entry = json!({
             "ts": ts,
             "method": sanitize_text(method, 32),
@@ -598,10 +667,37 @@ impl Server {
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(dir.join("mcp-audit.jsonl"))
+            .open(&audit_path)
         {
+            let _ = std::fs::set_permissions(&audit_path, Permissions::from_mode(0o600));
             let _ = writeln!(f, "{entry}");
+            drop(f);
+            compact_audit_log(&audit_path);
         }
+    }
+}
+
+fn compact_audit_log(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let len = meta.len();
+    if len <= MAX_AUDIT_BYTES {
+        return;
+    }
+    let Ok(mut f) = OpenOptions::new().read(true).open(path) else {
+        return;
+    };
+    let start = len.saturating_sub(AUDIT_KEEP_BYTES);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = Vec::new();
+    if f.take(AUDIT_KEEP_BYTES).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let _ = util::write_private(path, &buf[pos + 1..]);
     }
 }
 
@@ -824,10 +920,15 @@ fn sanitize_account_view(v: &AccountView<'_>, now: i64) -> Value {
             s.windows
                 .iter()
                 .map(|w| {
+                    let used = if w.used_pct.is_finite() {
+                        w.used_pct.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
                     json!({
                         "group": w.group.as_deref().map(|g| sanitize_text(g, 40)),
                         "name": sanitize_text(&w.name, 40),
-                        "used_pct": w.used_pct,
+                        "used_pct": used,
                         "left_pct": w.left(),
                         "resets_at": w.resets_at,
                         "resets_in_secs": w.resets_at.map(|t| (t - now).max(0)),
@@ -858,8 +959,9 @@ fn sanitize_account_view(v: &AccountView<'_>, now: i64) -> Value {
         .unwrap_or_default();
 
     let updated_at = v.st.and_then(|s| s.last_ok_at);
+    let clean_id = sanitize_text(&v.acc.id, 64);
     json!({
-        "id": v.acc.id,
+        "id": clean_id,
         "provider": v.acc.provider.name(),
         "label": sanitize_text(&v.acc.label, 80),
         "shared": v.acc.shared,
@@ -952,7 +1054,7 @@ fn build_recommend_payload(
 
     let candidate_json = |c: &Candidate<'_>| {
         json!({
-            "id": c.view.acc.id,
+            "id": sanitize_text(&c.view.acc.id, 64),
             "provider": c.view.acc.provider.name(),
             "label": sanitize_text(&c.view.acc.label, 80),
             "headroom_pct": c.headroom,
@@ -985,6 +1087,7 @@ fn build_alerts_payload(
     let expiring_secs = expiring_within_hours * 3600;
 
     for v in &views {
+        let clean_id = sanitize_text(&v.acc.id, 64);
         let label = sanitize_text(&v.acc.label, 80);
         let provider = v.acc.provider.name();
 
@@ -997,7 +1100,7 @@ fn build_alerts_payload(
             alerts.push(json!({
                 "severity": severity,
                 "kind": kind,
-                "account_id": v.acc.id,
+                "account_id": clean_id,
                 "provider": provider,
                 "label": label,
                 "message": sanitize_error(err),
@@ -1009,7 +1112,7 @@ fn build_alerts_payload(
                 alerts.push(json!({
                     "severity": "critical",
                     "kind": "exhausted",
-                    "account_id": v.acc.id,
+                    "account_id": clean_id,
                     "provider": provider,
                     "label": label,
                     "message": sanitize_text(blocked, 160),
@@ -1019,7 +1122,7 @@ fn build_alerts_payload(
                     alerts.push(json!({
                         "severity": "critical",
                         "kind": "exhausted",
-                        "account_id": v.acc.id,
+                        "account_id": clean_id,
                         "provider": provider,
                         "label": label,
                         "message": "quota exhausted (0% headroom)",
@@ -1028,7 +1131,7 @@ fn build_alerts_payload(
                     alerts.push(json!({
                         "severity": "warning",
                         "kind": "low_quota",
-                        "account_id": v.acc.id,
+                        "account_id": clean_id,
                         "provider": provider,
                         "label": label,
                         "message": format!("low headroom ({h:.0}% remaining)"),
@@ -1044,7 +1147,7 @@ fn build_alerts_payload(
                             alerts.push(json!({
                                 "severity": "warning",
                                 "kind": "expiring_reset",
-                                "account_id": v.acc.id,
+                                "account_id": clean_id,
                                 "provider": provider,
                                 "label": label,
                                 "expires_in_secs": rem,
@@ -1061,7 +1164,7 @@ fn build_alerts_payload(
         }
     }
 
-    let stale_limit = (cfg.interval_secs as i64 * 3).max(900);
+    let stale_limit = (cfg.interval_secs as i64).saturating_mul(3).max(900);
     if !views.is_empty() {
         let is_stale = st.newest_attempt().is_none_or(|ts| now - ts > stale_limit);
         if is_stale {
@@ -1094,7 +1197,7 @@ fn read_bounded_history_lines(path: &Path, max_bytes: u64) -> (Vec<String>, bool
     }
 
     let mut raw = Vec::new();
-    if file.read_to_end(&mut raw).is_err() {
+    if file.take(max_bytes).read_to_end(&mut raw).is_err() {
         return (Vec::new(), truncated);
     }
     let text = String::from_utf8_lossy(&raw);
@@ -1122,9 +1225,11 @@ fn build_history_payload(
     struct Sample {
         ts: i64,
         used_pct: f64,
+        resets_at: Option<i64>,
     }
 
-    let mut filtered_events: Vec<Value> = Vec::new();
+    let mut event_count: usize = 0;
+    let mut recent_events: VecDeque<Value> = VecDeque::with_capacity(limit);
     let mut series: BTreeMap<(String, Option<String>, String), Vec<Sample>> = BTreeMap::new();
 
     for line in lines {
@@ -1158,10 +1263,12 @@ fn build_history_payload(
                 arr.iter()
                     .filter_map(|w| {
                         let name = w.get("name").and_then(Value::as_str)?;
-                        let used = w.get("used_pct").and_then(Value::as_f64)?;
-                        if !used.is_finite() {
+                        let raw_used = w.get("used_pct").and_then(Value::as_f64)?;
+                        if !raw_used.is_finite() {
                             return None;
                         }
+                        let used = raw_used.clamp(0.0, 100.0);
+                        let resets_at = w.get("resets_at").and_then(Value::as_i64);
                         let group = w
                             .get("group")
                             .and_then(Value::as_str)
@@ -1170,19 +1277,27 @@ fn build_history_payload(
                         series
                             .entry((id.to_string(), group.clone(), clean_name.clone()))
                             .or_default()
-                            .push(Sample { ts, used_pct: used });
+                            .push(Sample {
+                                ts,
+                                used_pct: used,
+                                resets_at,
+                            });
                         Some(json!({
                             "group": group,
                             "name": clean_name,
                             "used_pct": used,
-                            "resets_at": w.get("resets_at").and_then(Value::as_i64),
+                            "resets_at": resets_at,
                         }))
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        filtered_events.push(json!({
+        event_count += 1;
+        if recent_events.len() == limit {
+            recent_events.pop_front();
+        }
+        recent_events.push_back(json!({
             "ts": ts,
             "id": id,
             "provider": acc_provider.map(Provider::name),
@@ -1192,20 +1307,30 @@ fn build_history_payload(
         }));
     }
 
-    let event_count = filtered_events.len();
-    let start = event_count.saturating_sub(limit);
-    let recent_events = filtered_events[start..].to_vec();
-
     let summaries: Vec<Value> = series
         .into_iter()
         .map(|((id, group, window), mut pts)| {
             pts.sort_by_key(|p| p.ts);
-            let first = &pts[0];
-            let last = &pts[pts.len() - 1];
+            // Measure burn rate over the latest contiguous segment (after any window reset).
+            let mut seg_start = 0usize;
+            for i in 1..pts.len() {
+                let used_dropped = pts[i - 1].used_pct - pts[i].used_pct > 5.0;
+                let reset_jumped = match (pts[i - 1].resets_at, pts[i].resets_at) {
+                    (Some(a), Some(b)) => b > a + 300,
+                    _ => false,
+                };
+                if used_dropped || reset_jumped {
+                    seg_start = i;
+                }
+            }
+            let seg = &pts[seg_start..];
+            let first = &seg[0];
+            let last = &seg[seg.len() - 1];
             let dt = last.ts - first.ts;
             let delta = last.used_pct - first.used_pct;
             let burn_per_hour = if dt >= 300 && delta > 0.0 {
-                Some((delta / (dt as f64 / 3600.0) * 10.0).round() / 10.0)
+                let r = (delta / (dt as f64 / 3600.0) * 10.0).round() / 10.0;
+                (r > 0.0).then_some(r)
             } else {
                 None
             };
@@ -1235,7 +1360,7 @@ fn build_history_payload(
         "truncated": truncated,
         "event_count": event_count,
         "summaries": summaries,
-        "events": recent_events,
+        "events": recent_events.into_iter().collect::<Vec<_>>(),
     })
 }
 
@@ -1337,17 +1462,29 @@ fn opt_i64_range(
     }
 }
 
-/// Strip ANSI CSI escapes and ASCII control chars, then redact secret/PII/home-path substrings.
+/// Strip ANSI/OSC/DCS escapes, Unicode bidi/zero-width/tag chars, and ASCII controls,
+/// then redact secrets, emails, URL credentials, and home/account paths.
 pub fn sanitize_text(input: &str, max_chars: usize) -> String {
     let clean = strip_ansi_and_controls(input);
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
     for raw_tok in clean.split_whitespace() {
-        if out
-            .last()
-            .is_some_and(|prev: &String| prev.eq_ignore_ascii_case("bearer"))
-        {
-            out.pop();
+        let stripped = trim_delims(raw_tok);
+        let is_bearer = stripped.eq_ignore_ascii_case("bearer");
+        if redact_next {
+            if out
+                .last()
+                .is_some_and(|prev| trim_delims(prev).eq_ignore_ascii_case("bearer"))
+            {
+                out.pop();
+            }
             out.push("[redacted]".to_string());
+            redact_next = is_bearer;
+            continue;
+        }
+        if is_bearer {
+            redact_next = true;
+            out.push(raw_tok.to_string());
             continue;
         }
         out.push(sanitize_token(raw_tok));
@@ -1360,25 +1497,56 @@ pub fn sanitize_error(input: &str) -> String {
     sanitize_text(input, 160)
 }
 
+fn is_unsafe_unicode(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 fn strip_ansi_and_controls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
                 }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
             continue;
         }
-        if c.is_control() {
-            if matches!(c, '\n' | '\r' | '\t') {
-                out.push(' ');
-            }
+        if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+            continue;
+        }
+        if c.is_control() || is_unsafe_unicode(c) {
             continue;
         }
         out.push(c);
@@ -1386,26 +1554,104 @@ fn strip_ansi_and_controls(input: &str) -> String {
     out
 }
 
+fn trim_delims(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';'
+                | '.'
+                | '"'
+                | '\''
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | ':'
+                | '='
+        )
+    })
+}
+
 fn sanitize_token(tok: &str) -> String {
-    let lower = tok.to_ascii_lowercase();
-    if lower.starts_with("sk-") && tok.len() > 8 {
-        return "[redacted]".into();
+    if tok.contains("://") && tok.contains('@') {
+        if let Some((scheme_user, host_rest)) = tok.split_once('@') {
+            if let Some((scheme, _)) = scheme_user.split_once("://") {
+                return format!("{scheme}://[redacted]@{host_rest}");
+            }
+        }
     }
-    if tok.starts_with("eyJ") && tok.matches('.').count() >= 2 && tok.len() > 20 {
-        return "[redacted]".into();
+    if !tok.contains("://") && tok.contains(['=', ':', ',']) {
+        let mut out = String::with_capacity(tok.len());
+        let mut redact_next = false;
+        let mut changed = false;
+        for chunk in tok.split_inclusive(['=', ':', ',']) {
+            let (piece, sep) = match chunk.strip_suffix(['=', ':', ',']) {
+                Some(p) => (p, &chunk[p.len()..]),
+                None => (chunk, ""),
+            };
+            let clean = trim_delims(piece);
+            if redact_next && !clean.is_empty() {
+                out.push_str("[redacted]");
+                out.push_str(sep);
+                redact_next = clean.eq_ignore_ascii_case("bearer");
+                changed = true;
+                continue;
+            }
+            if clean.eq_ignore_ascii_case("bearer") {
+                redact_next = true;
+                out.push_str(piece);
+                out.push_str(sep);
+                continue;
+            }
+            let sanitized = sanitize_atom(clean);
+            if sanitized != clean {
+                out.push_str(&sanitized);
+                changed = true;
+            } else {
+                out.push_str(piece);
+            }
+            out.push_str(sep);
+        }
+        if changed {
+            return out;
+        }
     }
-    if looks_like_email(tok) {
-        return "[redacted-email]".into();
-    }
-    if let Some(redacted_path) = redact_home_path(tok) {
-        return redacted_path;
+    let clean = trim_delims(tok);
+    let sanitized = sanitize_atom(clean);
+    if sanitized != clean {
+        return sanitized;
     }
     tok.to_string()
 }
 
+fn sanitize_atom(atom: &str) -> String {
+    let lower = atom.to_ascii_lowercase();
+    if (lower.starts_with("sk-") || lower.starts_with("ghp_") || lower.starts_with("gho_"))
+        && atom.len() > 8
+    {
+        return "[redacted]".into();
+    }
+    if atom.starts_with("AIza") && atom.len() > 16 {
+        return "[redacted]".into();
+    }
+    if atom.starts_with("eyJ") && atom.matches('.').count() >= 2 && atom.len() > 20 {
+        return "[redacted]".into();
+    }
+    if looks_like_email(atom) {
+        return "[redacted-email]".into();
+    }
+    if let Some(redacted_path) = redact_home_path(atom) {
+        return redacted_path;
+    }
+    atom.to_string()
+}
+
 fn looks_like_email(tok: &str) -> bool {
-    let trimmed = tok
-        .trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '"' | '\'' | '(' | ')' | '<' | '>'));
+    let trimmed = trim_delims(tok);
     let Some((user, domain)) = trimmed.split_once('@') else {
         return false;
     };
@@ -1420,13 +1666,14 @@ fn looks_like_email(tok: &str) -> bool {
 }
 
 fn redact_home_path(tok: &str) -> Option<String> {
-    if tok.contains("/accounts/") && tok.starts_with('/') {
+    let clean = trim_delims(tok);
+    if clean.contains("/accounts/") && clean.starts_with('/') {
         return Some("[path]".into());
     }
     let home = util::home();
     let home_str = home.to_string_lossy();
     if !home_str.is_empty() && home_str != "/" {
-        if let Some(rest) = tok.strip_prefix(home_str.as_ref()) {
+        if let Some(rest) = clean.strip_prefix(home_str.as_ref()) {
             if rest.is_empty() || rest.starts_with('/') {
                 return Some(if rest.is_empty() {
                     "~".into()
@@ -1436,7 +1683,7 @@ fn redact_home_path(tok: &str) -> Option<String> {
             }
         }
     }
-    if let Some(after_home) = tok.strip_prefix("/home/") {
+    if let Some(after_home) = clean.strip_prefix("/home/") {
         if let Some((_, rest)) = after_home.split_once('/') {
             return Some(format!("~/{rest}"));
         }
@@ -1586,12 +1833,16 @@ mod tests {
             ..Default::default()
         });
         let pre = srv
-            .handle_raw_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 1000)
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                1000,
+                10,
+            )
             .unwrap();
         assert_eq!(pre["error"]["code"], ERR_NOT_INITIALIZED);
 
         let ping = srv
-            .handle_raw_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, 1000)
+            .handle_raw_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, 1000, 10)
             .unwrap();
         assert_eq!(ping["result"], json!({}));
 
@@ -1599,6 +1850,7 @@ mod tests {
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
@@ -1607,12 +1859,17 @@ mod tests {
         assert!(srv
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-                1000
+                1000,
+                10
             )
             .is_none());
 
         let tools = srv
-            .handle_raw_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#, 1000)
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+                1000,
+                10,
+            )
             .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
         assert_eq!(list.len(), 4);
@@ -1621,13 +1878,71 @@ mod tests {
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
 
-        let bad_json = srv.handle_raw_line("{not json", 1000).unwrap();
+        // Negotiated 2025-03-26 omits structuredContent for compatibility.
+        let call = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"get_alerts","arguments":{}}}"#,
+                1000,
+                10,
+            )
+            .unwrap();
+        assert!(call["result"].get("structuredContent").is_none());
+
+        let bad_json = srv.handle_raw_line("{not json", 1000, 10).unwrap();
         assert_eq!(bad_json["error"]["code"], ERR_PARSE);
 
         let unknown = srv
-            .handle_raw_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/nope"}"#, 1000)
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/nope"}"#,
+                1000,
+                10,
+            )
             .unwrap();
         assert_eq!(unknown["error"]["code"], ERR_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn rejects_invalid_ids_malformed_objects_and_invalid_utf8() {
+        let mut srv = Server::new(Options {
+            audit_log: false,
+            ..Default::default()
+        });
+        for bad in [
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+            r#"{"foo":1}"#,
+            r#"{"jsonrpc":"2.0"}"#,
+        ] {
+            let r = srv.handle_raw_line(bad, 1000, 10).unwrap();
+            assert_eq!(r["error"]["code"], ERR_INVALID_REQUEST, "{bad}");
+        }
+
+        // Invalid UTF-8 line emits -32700 parse error and keeps serving.
+        let mut raw_input = Vec::from(&b"\xff\xfe\n"[..]);
+        raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":"s1","method":"ping"}"#);
+        raw_input.push(b'\n');
+        let mut reader = BufReader::new(Cursor::new(raw_input));
+        let mut out = Vec::new();
+        serve_io(
+            &mut reader,
+            &mut out,
+            Options {
+                audit_log: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], ERR_PARSE);
+        assert_eq!(lines[1]["id"], "s1");
+        assert_eq!(lines[1]["result"], json!({}));
     }
 
     #[test]
@@ -1672,20 +1987,35 @@ mod tests {
             audit_log: false,
             ..Default::default()
         });
-        srv.handle_raw_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, 1000);
+        srv.handle_raw_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            1000,
+            10,
+        );
 
         let unknown_key = srv
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_quota","arguments":{"shell":"rm -rf"}}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(unknown_key["error"]["code"], ERR_INVALID_PARAMS);
+
+        let unknown_outer = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_quota","extra":1}}"#,
+                1000,
+                10,
+            )
+            .unwrap();
+        assert_eq!(unknown_outer["error"]["code"], ERR_INVALID_PARAMS);
 
         let bad_id = srv
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_quota","arguments":{"account_id":"../etc/passwd"}}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(bad_id["error"]["code"], ERR_INVALID_PARAMS);
@@ -1694,6 +2024,7 @@ mod tests {
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recommend_account","arguments":{"provider":"openai"}}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(bad_provider["error"]["code"], ERR_INVALID_PARAMS);
@@ -1702,9 +2033,41 @@ mod tests {
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_quota","arguments":{"live":true}}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(live_denied["result"]["isError"], true);
+    }
+
+    #[test]
+    fn server_enforces_rate_limit_across_calls() {
+        let mut srv = Server::new(Options {
+            audit_log: false,
+            ..Default::default()
+        });
+        srv.handle_raw_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            1000,
+            100,
+        );
+        for i in 0..MAX_CALLS_PER_MINUTE {
+            let r = srv
+                .handle_raw_line(
+                    &format!(r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"get_alerts"}}}}"#, i + 10),
+                    1000,
+                    100,
+                )
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false);
+        }
+        let denied = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":999,"method":"tools/call","params":{"name":"get_alerts"}}"#,
+                1000,
+                100,
+            )
+            .unwrap();
+        assert_eq!(denied["error"]["code"], ERR_RATE_LIMITED);
     }
 
     #[test]
@@ -1796,17 +2159,53 @@ mod tests {
     }
 
     #[test]
+    fn history_burn_rate_across_reset_uses_latest_segment() {
+        let now = 1_000_000;
+        let (cfg, _) = sample_cfg_state(now);
+        let dir = std::env::temp_dir().join(format!("espial-mcp-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let content = format!(
+            concat!(
+                "{{\"ts\":{},\"id\":\"codex-a\",\"windows\":[{{\"name\":\"5h\",\"used_pct\":90.0,\"resets_at\":{}}}]}}\n",
+                "{{\"ts\":{},\"id\":\"codex-a\",\"windows\":[{{\"name\":\"5h\",\"used_pct\":5.0,\"resets_at\":{}}}]}}\n",
+                "{{\"ts\":{},\"id\":\"codex-a\",\"windows\":[{{\"name\":\"5h\",\"used_pct\":25.0,\"resets_at\":{}}}]}}\n"
+            ),
+            now - 7200,
+            now - 3600,
+            now - 3600,
+            now + 14400,
+            now,
+            now + 14400,
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let payload = build_history_payload(&cfg, &path, Some("codex-a"), None, 24, 50, now);
+        let s = &payload["summaries"][0];
+        assert_eq!(s["delta_used_pct"], 20.0);
+        assert_eq!(s["burn_pct_per_hour"], 20.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resources_read_rejects_unknown_uri_and_missing_uri() {
         let mut srv = Server::new(Options {
             audit_log: false,
             ..Default::default()
         });
-        srv.handle_raw_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, 1000);
+        srv.handle_raw_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            1000,
+            10,
+        );
 
         let missing = srv
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(missing["error"]["code"], ERR_INVALID_PARAMS);
@@ -1815,26 +2214,33 @@ mod tests {
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"espial://secret"}}"#,
                 1000,
+                10,
             )
             .unwrap();
         assert_eq!(unknown["error"]["code"], ERR_INVALID_PARAMS);
     }
 
     #[test]
-    fn live_cooldown_returns_cached_without_polling() {
-        let now = 1_000_000;
+    fn live_cooldown_returns_cached_without_polling_even_on_clock_jump() {
+        let wall_now = 1_000_000;
+        let mono_now = 100;
         let mut srv = Server::new(Options {
             allow_live: true,
             live_cooldown_secs: 60,
             audit_log: false,
         });
-        srv.last_live_poll_at = Some(now - 15);
-        srv.handle_raw_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, now);
+        srv.last_live_poll_mono = Some(mono_now - 15);
+        srv.handle_raw_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            wall_now - 5000,
+            mono_now,
+        );
 
         let resp = srv
             .handle_raw_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_quota","arguments":{"live":true}}}"#,
-                now,
+                wall_now - 5000,
+                mono_now,
             )
             .unwrap();
         assert_eq!(resp["result"]["isError"], false);
@@ -1860,5 +2266,28 @@ mod tests {
         assert!(clean.contains("[redacted-email]"));
         assert!(clean.contains("[redacted]"));
         assert!(clean.contains("[path]"));
+    }
+
+    #[test]
+    fn sanitize_blocks_adversarial_bypasses() {
+        let raw = concat!(
+            "\x1b]0;evil\x07",
+            "\u{202E}Bearer\u{200B} Bearer double-secret ",
+            r#"{"email":"bob@corp.org","key":"AIzaSyDummyKeyValue123456789"} "#,
+            "https://user:pass123@api.example.com/v1 ",
+            "\"/home/bob/.codex/auth.json\""
+        );
+        let clean = sanitize_text(raw, 500);
+        assert!(!clean.contains("evil"));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains("double-secret"));
+        assert!(!clean.contains("bob@corp.org"));
+        assert!(!clean.contains("AIzaSyDummyKeyValue123456789"));
+        assert!(!clean.contains("pass123"));
+        assert!(!clean.contains("/home/bob"));
+        assert!(clean.contains("[redacted-email]"));
+        assert!(clean.contains("[redacted]"));
+        assert!(clean.contains("~/.codex/auth.json"));
     }
 }

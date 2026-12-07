@@ -55,6 +55,8 @@ fn mcp_stdio_end_to_end_and_sanitization() {
     let cfg = json!({
         "interval_secs": 300,
         "antigravity_pools": ["Gemini"],
+        "codex_app_offered": true,
+        "antigravity_app_offered": true,
         "accounts": [
             {
                 "id": "codex-a",
@@ -223,6 +225,12 @@ fn mcp_stdio_end_to_end_and_sanitization() {
                 "method": "resources/read",
                 "params": {"uri": "espial://quota/current"}
             }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": {"uri": "espial://alerts"}
+            }),
         ];
         for msg in &messages {
             writeln!(stdin, "{msg}").unwrap();
@@ -252,7 +260,7 @@ fn mcp_stdio_end_to_end_and_sanitization() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(responses.len(), 9);
+    assert_eq!(responses.len(), 10);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 4);
@@ -289,6 +297,10 @@ fn mcp_stdio_end_to_end_and_sanitization() {
         responses[8]["result"]["contents"][0]["uri"],
         "espial://quota/current"
     );
+    assert_eq!(
+        responses[9]["result"]["contents"][0]["uri"],
+        "espial://alerts"
+    );
 
     let audit_path = env.data_home.join("espial/mcp-audit.jsonl");
     let mode = fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
@@ -299,7 +311,7 @@ fn mcp_stdio_end_to_end_and_sanitization() {
 }
 
 #[test]
-fn mcp_print_config_emits_valid_json_snippet() {
+fn mcp_print_config_emits_pure_json_to_stdout() {
     let bin = env!("CARGO_BIN_EXE_espial");
     let out = Command::new(bin)
         .args(["mcp", "--print-config"])
@@ -307,7 +319,45 @@ fn mcp_print_config_emits_valid_json_snippet() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let json_part = stdout.split("\n\n#").next().unwrap();
-    let v: Value = serde_json::from_str(json_part).unwrap();
+    let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["mcpServers"]["espial"]["args"], json!(["mcp"]));
+}
+
+#[test]
+fn mcp_cache_only_does_not_create_config_file() {
+    let env = TempEnv::new("mcp-readonly");
+    let cfg_path = env.config_home.join("espial/config.json");
+    assert!(!cfg_path.exists());
+
+    let bin = env!("CARGO_BIN_EXE_espial");
+    let mut child = Command::new(bin)
+        .args(["mcp", "--no-audit"])
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .env("XDG_DATA_HOME", &env.data_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_quota"}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(!cfg_path.exists());
+    assert!(!env.data_home.join("espial/mcp-audit.jsonl").exists());
 }
