@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (C) Hamza Gouda
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Screenshot the Espial extension in a hidden GNOME Shell (no window, own settings database),
 # so the real desktop is never touched. Usage: dev/shelltest/run.sh OUT_DIR [FAKE_BIN_DIR] [EXPAND_REGEX]
 #   FAKE_BIN_DIR: a folder with a fake `espial` that prints sample JSON (else the real data is used)
@@ -8,6 +10,8 @@ out="$(mkdir -p "${1:?output folder}" && cd "$1" && pwd)"
 fake="${2:-}"
 expand="${3:-}"
 data="$out/data"
+db_name="espialtest_$$"
+trap 'rm -f "$HOME/.config/dconf/${db_name}"' EXIT
 rm -rf "${data:?}"
 mkdir -p "$data/gnome-shell/extensions"
 cp -r "$here/../../gnome-extension/espial@hamza-gouda" "$here/espial-test@local" "$data/gnome-shell/extensions/"
@@ -21,8 +25,11 @@ if [ -n "$theme" ] && [ -d "$HOME/.local/share/gnome-shell/extensions/$ut" ]; th
 else
     exts="['espial@hamza-gouda', 'espial-test@local']"
 fi
-ln -s "$HOME/.local/share/espial" "$data/espial" 2>/dev/null || true
-db_name="espialtest_$$"
+if [ -z "$fake" ]; then
+    ln -s "$HOME/.local/share/espial" "$data/espial" 2>/dev/null || true
+else
+    mkdir -p "$data/espial"
+fi
 echo "user-db:${db_name}" > "$out/profile"
 rm -f "$out"/*.png
 path="$PATH"
@@ -37,6 +44,5 @@ timeout -k 5 30 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no
 '
 timeout -k 5 75 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
     ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" bash -c "$inner" > "$out/outer.log" 2>&1
-rm -f "$HOME/.config/dconf/${db_name}"
 grep -E "ESPIAL-TEST|JS ERROR|JS WARNING" "$out/shell.log" | cut -c1-600
 ls "$out"/*.png 2>/dev/null

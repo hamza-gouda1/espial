@@ -41,15 +41,21 @@ import {
     windowOf,
 } from './logic.js';
 
-const REFRESH_SECS = 30;
-const NOTIFY_GAP_SECS = 3600;
+const UI_TICK_SECS = 60;
+const SUBPROC_TIMEOUT_SECS = 35;
+const INSTALL_DOCS_URL = 'https://github.com/hamza-gouda1/espial#installation';
 
 const CENTER = Clutter.ActorAlign.CENTER;
 const END = Clutter.ActorAlign.END;
 const START = Clutter.ActorAlign.START;
 const METER_W = 192;
 const TEXT_W = 428;
-const FACT_LABEL_W = 74;
+const FACT_LABEL_W = 84;
+
+const VBOX_PROPS = GObject.Object.find_property.call(St.BoxLayout, 'orientation')
+    ? {orientation: Clutter.Orientation.VERTICAL}
+    : {vertical: true};
+const vbox = (props = {}) => new St.BoxLayout({...VBOX_PROPS, ...props});
 
 // ------------------------------------------------------------ formatting & widgets
 
@@ -140,20 +146,37 @@ function progressBar(width, height, left, pace, showTick = true) {
     return track;
 }
 
-function makeSwitch(active, onToggle) {
+const fmtIn = secs => (secs <= 0 ? 'now' : `in ${fmtDur(secs)}`);
+
+function findEspialBin() {
+    return GLib.find_program_in_path('espial') ??
+        GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'espial']);
+}
+
+function makeSwitch(active, accessibleName, onToggle) {
+    let state = Boolean(active);
     const track = new St.Button({
-        style_class: active ? 'esp-switch esp-switch-on' : 'esp-switch',
+        style_class: state ? 'esp-switch esp-switch-on' : 'esp-switch',
         can_focus: true,
+        toggle_mode: true,
+        checked: state,
+        accessible_name: accessibleName,
         y_align: CENTER,
     });
     const knob = new St.Widget({
         style_class: 'esp-switch-knob',
-        x_align: active ? END : START,
+        x_align: state ? END : START,
         x_expand: true,
         y_align: CENTER,
     });
     track.set_child(knob);
-    track.connect('clicked', () => onToggle(!active));
+    track.connect('clicked', () => {
+        state = !state;
+        track.checked = state;
+        track.style_class = state ? 'esp-switch esp-switch-on' : 'esp-switch';
+        knob.x_align = state ? END : START;
+        onToggle(state);
+    });
     return track;
 }
 
@@ -165,27 +188,39 @@ class QuotaIndicator extends PanelMenu.Button {
         super._init(0.5, 'Espial');
         this._ext = ext;
         this._settings = settings;
-        this._bin = GLib.find_program_in_path('espial') ??
-            GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'espial']);
+        this._bin = findEspialBin();
+        this._missingBin = false;
         this._cancellable = new Gio.Cancellable();
+        this._procs = new Set();
+        this._espialIcon = Gio.FileIcon.new(
+            Gio.File.new_for_path(`${ext.path}/icons/espial-symbolic.svg`)
+        );
         this._data = null;
+        this._lastRaw = null;
+        this._lastFailure = null;
         this._failure = null;
         this._busy = false;
+        this._pendingRefresh = false;
+        this._pendingLive = false;
         this._checking = false;
         this._view = 'quota'; // 'quota' | 'settings'
+        this._lastRenderedView = 'quota';
         this._expanded = new Set();
         this._seenLeft = new Map();
         this._seenError = new Map();
         this._notified = new Map();
+        this._notifiedResets = new Set();
         this._themeMode = null;
         this._monitors = [];
         this._monitorDebounceId = 0;
         this._scrollIdleId = 0;
+        this._uiTickTimer = 0;
+        this._resetTimer = 0;
 
         // Top bar layout
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box esp-panel'});
         this._icon = new St.Icon({
-            gicon: Gio.icon_new_for_string(`${ext.path}/icons/espial-symbolic.svg`),
+            gicon: this._espialIcon,
             style_class: 'system-status-icon',
         });
         box.add_child(this._icon);
@@ -201,34 +236,81 @@ class QuotaIndicator extends PanelMenu.Button {
         this._menuStyleSig = this.menu.box.connect('style-changed', () => this._syncTheme());
 
         this._settingsSig = this._settings.connect('changed', (_s, key) => {
-            if (key !== 'panel-position')
-                this._render();
+            if (key === 'panel-position')
+                return;
+            this._renderPanel();
+            if (this.menu.isOpen && this._view === 'quota')
+                this._renderMenu();
         });
 
-        this.menu.connect('open-state-changed', (_m, open) => {
+        this._openStateSig = this.menu.connect('open-state-changed', (_m, open) => {
             if (open) {
                 this._syncTheme();
+                this._renderMenu();
+                this._startUiTick();
                 this.refresh(false);
             } else {
+                this._stopUiTick();
                 this._view = 'quota';
             }
         });
 
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, REFRESH_SECS, () => {
-            this.refresh(false);
-            return GLib.SOURCE_CONTINUE;
-        });
-
         this._setupMonitors();
         this._syncTheme();
-        this._render();
+        this._renderPanel();
         this.refresh(false);
+    }
+
+    _startUiTick() {
+        if (this._uiTickTimer)
+            return;
+        this._uiTickTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, UI_TICK_SECS, () => {
+            if (!this.menu.isOpen) {
+                this._uiTickTimer = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            if (this._view === 'quota')
+                this._renderMenu();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _stopUiTick() {
+        if (this._uiTickTimer) {
+            GLib.source_remove(this._uiTickTimer);
+            this._uiTickTimer = 0;
+        }
+    }
+
+    _scheduleNextResetWakeup(data) {
+        if (this._resetTimer) {
+            GLib.source_remove(this._resetTimer);
+            this._resetTimer = 0;
+        }
+        const now = nowSecs();
+        let earliest = Infinity;
+        for (const acc of data?.accounts ?? []) {
+            if (acc.hidden || !acc.offline)
+                continue;
+            for (const w of acc.windows ?? []) {
+                if (w.resets_at && w.resets_at > now && w.resets_at < earliest)
+                    earliest = w.resets_at;
+            }
+        }
+        if (!Number.isFinite(earliest))
+            return;
+        const delay = Math.max(2, earliest - now + 2);
+        this._resetTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._resetTimer = 0;
+            this.refresh(false);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // ---------------------------------------------------- theme & file monitors
 
     _syncTheme() {
-        let dark = this._ifaceSettings.get_string('color-scheme') === 'prefer-dark';
+        let dark = this._ifaceSettings.get_string('color-scheme') !== 'prefer-light';
         try {
             const node = this.menu.box.get_theme_node();
             const bg = node.get_background_color();
@@ -237,7 +319,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 dark = lum < 0.5;
             }
         } catch {
-            // fallback to color-scheme
+            // fallback to color-scheme (default dark Shell unless prefer-light)
         }
         const next = dark ? 'dark' : 'light';
         if (this._themeMode === next)
@@ -264,15 +346,15 @@ class QuotaIndicator extends PanelMenu.Button {
             try {
                 const file = Gio.File.new_for_path(dirPath);
                 const mon = file.monitor_directory(Gio.FileMonitorFlags.NONE, this._cancellable);
-                mon.connect('changed', (_m, f, _o, ev) => {
+                const sig = mon.connect('changed', (_m, f, _o, ev) => {
                     if (ev === Gio.FileMonitorEvent.ATTRIBUTE_CHANGED)
                         return;
                     const name = f?.get_basename() ?? '';
-                    if (name.endsWith('.lock') || name.includes('.tmp.'))
+                    if (name !== 'config.json' && name !== 'state.json')
                         return;
                     this._scheduleMonitorRefresh();
                 });
-                this._monitors.push(mon);
+                this._monitors.push({mon, sig});
             } catch {
                 // directory may not exist yet
             }
@@ -292,27 +374,52 @@ class QuotaIndicator extends PanelMenu.Button {
     // ---------------------------------------------------- data
 
     refresh(live) {
-        if (this._busy)
+        if (this._busy) {
+            this._pendingRefresh = true;
+            this._pendingLive ||= live;
             return;
+        }
         this._busy = true;
         this._checking = live;
-        if (live)
+        if (live && this.menu.isOpen)
             this._renderMenu();
         const args = live ? ['--live', '--json', '--all'] : ['--json', '--cached', '--all'];
-        this._run(args, (out, err) => {
+        this._run(args, (ok, out, err) => {
             this._busy = false;
             this._checking = false;
+            let changed = false;
             try {
+                if (!ok)
+                    throw new Error(err?.trim() || 'command failed');
                 if (!out)
                     throw new Error(err?.trim() || 'no output');
                 const data = JSON.parse(out);
+                this._missingBin = false;
                 this._alert(data);
+                this._scheduleNextResetWakeup(data);
                 this._data = data;
                 this._failure = null;
+                changed = out !== this._lastRaw || this._lastFailure !== null;
+                this._lastRaw = out;
+                this._lastFailure = null;
             } catch (e) {
-                this._failure = `Can't read espial: ${e.message}`;
+                this._bin = findEspialBin();
+                this._missingBin = !GLib.file_test(this._bin, GLib.FileTest.IS_EXECUTABLE);
+                const msg = this._missingBin
+                    ? 'The `espial` CLI binary was not found in PATH or ~/.local/bin.'
+                    : `Can't read espial: ${e.message}`;
+                changed = this._lastFailure !== msg;
+                this._failure = msg;
+                this._lastFailure = msg;
             }
-            this._render();
+            if (changed || live)
+                this._render();
+            if (this._pendingRefresh) {
+                const nextLive = this._pendingLive;
+                this._pendingRefresh = false;
+                this._pendingLive = false;
+                this.refresh(nextLive);
+            }
         });
     }
 
@@ -324,33 +431,61 @@ class QuotaIndicator extends PanelMenu.Button {
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
             );
         } catch (e) {
-            done(null, e.message);
+            done(false, null, e.message);
             return;
         }
+        this._procs.add(proc);
+        let timedOut = false;
+        const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, SUBPROC_TIMEOUT_SECS, () => {
+            timedOut = true;
+            try {
+                proc.force_exit();
+            } catch {
+                // ignore if already exited
+            }
+            return GLib.SOURCE_REMOVE;
+        });
         proc.communicate_utf8_async(null, this._cancellable, (p, res) => {
-            let out = null, err = null;
+            GLib.source_remove(timeoutId);
+            this._procs.delete(p);
+            let ok = false;
+            let out = null;
+            let err = null;
             try {
                 [, out, err] = p.communicate_utf8_finish(res);
+                ok = !timedOut && p.get_successful();
+                if (timedOut && !err)
+                    err = 'timed out';
             } catch (e) {
                 if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
                     return;
                 err = e.message;
             }
-            done(out, err);
+            done(ok, out, err);
         });
     }
 
     _openTerminal(args) {
         const cmd = [this._bin, ...args].map(a => GLib.shell_quote(a)).join(' ');
         const script = `${cmd}; echo; read -r -p "Press Enter to close this window… " _`;
-        const candidates = [
-            ['gnome-terminal', ['gnome-terminal', '--', 'bash', '-c', script]],
-            ['kgx', ['kgx', '--', 'bash', '-c', script]],
+        const candidates = [];
+        try {
+            const termSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.default-applications.terminal'});
+            const exec = termSettings.get_string('exec');
+            const execArg = termSettings.get_string('exec-arg') || '-e';
+            if (exec)
+                candidates.push([exec, [exec, execArg, 'bash', '-c', script]]);
+        } catch {
+            // default terminal schema unavailable
+        }
+        candidates.push(
             ['ptyxis', ['ptyxis', '--', 'bash', '-c', script]],
+            ['kgx', ['kgx', '--', 'bash', '-c', script]],
+            ['gnome-terminal', ['gnome-terminal', '--', 'bash', '-c', script]],
             ['x-terminal-emulator', ['x-terminal-emulator', '-e', 'bash', '-c', script]],
             ['kitty', ['kitty', 'bash', '-c', script]],
-            ['alacritty', ['alacritty', '-e', 'bash', '-c', script]],
-        ];
+            ['alacritty', ['alacritty', '-e', 'bash', '-c', script]]
+        );
         const found = candidates.find(([bin]) => GLib.find_program_in_path(bin));
         if (!found) {
             Main.notify('Espial', `Run in a terminal: ${cmd}`);
@@ -377,18 +512,17 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _notify(topic, title, body) {
         const now = nowSecs();
-        if (now - (this._notified.get(topic) ?? 0) < NOTIFY_GAP_SECS)
+        if (now - (this._notified.get(topic) ?? 0) < 3600)
             return;
         this._notified.set(topic, now);
         Main.notify(title, body);
     }
 
     _alert(data) {
-        if (!this._settings.get_boolean('notifications-enabled'))
-            return;
-        const allowLow = this._settings.get_boolean('notify-low-quota');
-        const allowResets = this._settings.get_boolean('notify-resets');
-        const allowAuth = this._settings.get_boolean('notify-auth');
+        const enabled = this._settings.get_boolean('notifications-enabled');
+        const allowLow = enabled && this._settings.get_boolean('notify-low-quota');
+        const allowResets = enabled && this._settings.get_boolean('notify-resets');
+        const allowAuth = enabled && this._settings.get_boolean('notify-auth');
         const now = nowSecs();
 
         for (const acc of data.accounts ?? []) {
@@ -403,7 +537,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 if (prev === undefined || acc.offline)
                     continue;
                 const what = `${w.group ? `${w.group} ` : ''}${w.name === '5h' ? '5-hour' : 'weekly'}`;
-                const when = w.resets_at ? `Resets ${fmtClock(w.resets_at)} (in ${fmtDur(w.resets_at - now)}).` : '';
+                const when = w.resets_at ? `Resets ${fmtClock(w.resets_at)} (${fmtIn(w.resets_at - now)}).` : '';
                 const left = w.left_pct;
                 if (allowLow && prev > 0 && left <= 0)
                     this._notify(`${key}/0`, `${acc.label} is out of ${what} quota`, `Switch to another account. ${when}`.trim());
@@ -419,19 +553,24 @@ class QuotaIndicator extends PanelMenu.Button {
                     if (!r.expires_at)
                         continue;
                     const leftSecs = r.expires_at - now;
-                    const when = `expires ${fmtClock(r.expires_at)} (in ${fmtDur(leftSecs)})`;
-                    if (leftSecs > 0 && leftSecs < 2 * 3600)
-                        this._notify(`${acc.id}/${r.label}/2h`, `Free reset for ${acc.label} ${when}`, 'Use it before then.');
-                    else if (leftSecs > 0 && leftSecs < 24 * 3600)
-                        this._notify(`${acc.id}/${r.label}/24h`, `Free reset for ${acc.label} ${when}`, 'Use it before it expires.');
+                    const when = `expires ${fmtClock(r.expires_at)} (${fmtIn(leftSecs)})`;
+                    const key2h = `${acc.id}/${r.label}/${r.expires_at}/2h`;
+                    const key24h = `${acc.id}/${r.label}/${r.expires_at}/24h`;
+                    if (leftSecs > 0 && leftSecs < 2 * 3600 && !this._notifiedResets.has(key2h)) {
+                        this._notifiedResets.add(key2h);
+                        this._notifiedResets.add(key24h);
+                        Main.notify(`Free reset for ${acc.label} ${when}`, 'Use it before then.');
+                    } else if (leftSecs > 0 && leftSecs < 24 * 3600 && !this._notifiedResets.has(key24h)) {
+                        this._notifiedResets.add(key24h);
+                        Main.notify(`Free reset for ${acc.label} ${when}`, 'Use it before it expires.');
+                    }
                 }
             }
-            if (allowAuth) {
-                const before = this._seenError.get(acc.id);
-                this._seenError.set(acc.id, needsSignIn(acc));
-                if (before === false && needsSignIn(acc))
-                    this._notify(`${acc.id}/signin`, `${acc.label} needs signing in again`, 'Open Espial and click "Sign in again".');
-            }
+            const before = this._seenError.get(acc.id);
+            const signIn = needsSignIn(acc);
+            this._seenError.set(acc.id, signIn);
+            if (allowAuth && before === false && signIn)
+                this._notify(`${acc.id}/signin`, `${acc.label} needs signing in again`, 'Open Espial and click "Sign in again".');
         }
     }
 
@@ -439,7 +578,8 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _render() {
         this._renderPanel();
-        this._renderMenu();
+        if (this.menu.isOpen)
+            this._renderMenu();
     }
 
     _renderPanel() {
@@ -447,19 +587,28 @@ class QuotaIndicator extends PanelMenu.Button {
         const all = this._allAccounts();
         const accounts = this._visibleAccounts();
 
+        if (this._failure) {
+            this._panelItems.add_child(panelLabel('!', 'esp-panel-name'));
+            this._icon.opacity = 255;
+            this.accessible_name = `Espial: ${this._failure}`;
+            return;
+        }
         if (!all.length) {
-            this._panelItems.add_child(panelLabel(this._failure ? '!' : '…', 'esp-panel-name'));
-            this._icon.opacity = this._failure ? 255 : 170;
+            this._panelItems.add_child(panelLabel('…', 'esp-panel-name'));
+            this._icon.opacity = 170;
+            this.accessible_name = 'Espial: no accounts configured';
             return;
         }
         if (!accounts.length) {
             this._icon.opacity = 165;
+            this.accessible_name = 'Espial: all accounts hidden';
             return;
         }
 
         const style = this._settings.get_string('panel-style');
         const showResets = this._settings.get_boolean('show-panel-resets');
         let attention = false;
+        const a11ySummary = [];
 
         if (showResets && style !== 'icon') {
             const freeResets = accounts.reduce(
@@ -475,9 +624,11 @@ class QuotaIndicator extends PanelMenu.Button {
         if (style === 'icon') {
             attention = accounts.some(a => needsSignIn(a) || (hasQuota(a) && a.headroom < 15));
             this._icon.opacity = attention ? 255 : 195;
+            this.accessible_name = 'Espial quota monitor';
             return;
         }
 
+        const servicesWithPanelWarn = new Set();
         for (const s of SERVICES) {
             const mine = accounts.filter(a => a.provider === s.id);
             if (!mine.length)
@@ -486,13 +637,18 @@ class QuotaIndicator extends PanelMenu.Button {
             const best = bestAcc ? bestAcc.headroom : null;
 
             if (style === 'dots') {
-                const dotClass = best === null ? 'esp-bg-panel-low' : `esp-bg-panel-${level(best)}`;
-                const dot = new St.Widget({
-                    style_class: `esp-panel-dot ${dotClass}`,
-                    y_align: CENTER,
-                });
-                this._panelItems.add_child(dot);
-                attention ||= best === null || best < 15;
+                if (best === null || best < 15) {
+                    this._panelItems.add_child(warnIcon(11, 'esp-low'));
+                    servicesWithPanelWarn.add(s.id);
+                    attention = true;
+                } else {
+                    const dotClass = `esp-bg-panel-${level(best)}`;
+                    this._panelItems.add_child(new St.Widget({
+                        style_class: `esp-panel-dot ${dotClass}`,
+                        y_align: CENTER,
+                    }));
+                }
+                a11ySummary.push(`${s.title} ${best === null ? 'warning' : pct(best)}`);
                 continue;
             }
 
@@ -501,13 +657,16 @@ class QuotaIndicator extends PanelMenu.Button {
 
             if (best === null) {
                 item.add_child(warnIcon(13, 'esp-low'));
+                servicesWithPanelWarn.add(s.id);
                 attention = true;
+                a11ySummary.push(`${s.title} needs sign-in`);
             } else if (style === 'min') {
                 const v = panelLabel(pct(best), `esp-panel-pct esp-${level(best)}`);
                 if (bestAcc.offline || bestAcc.error)
                     v.add_style_class_name('esp-panel-muted');
                 item.add_child(v);
                 attention ||= best < 15;
+                a11ySummary.push(`${s.title} ${pct(best)}`);
             } else {
                 const group = bestPool(bestAcc);
                 const w5 = windowOf(bestAcc, group, '5h');
@@ -532,25 +691,29 @@ class QuotaIndicator extends PanelMenu.Button {
                     nums.add_child(fallback);
                 }
                 attention ||= best < 15;
+                a11ySummary.push(`${s.title} ${panelNumbers(bestAcc)}`);
             }
             this._panelItems.add_child(item);
         }
 
-        const signIns = accounts.filter(needsSignIn).length;
-        if (signIns) {
+        const extraSignIns = accounts.filter(a => needsSignIn(a) && !servicesWithPanelWarn.has(a.provider)).length;
+        if (extraSignIns) {
             const warn = new St.BoxLayout({style_class: 'esp-panel-item', y_align: CENTER});
             warn.add_child(warnIcon(13, 'esp-low'));
-            warn.add_child(panelLabel(`${signIns}`, 'esp-panel-pct esp-low'));
+            warn.add_child(panelLabel(`${extraSignIns}`, 'esp-panel-pct esp-low'));
             this._panelItems.add_child(warn);
             attention = true;
         }
         this._icon.opacity = attention ? 255 : 195;
+        this.accessible_name = a11ySummary.length ? `Espial: ${a11ySummary.join(', ')}` : 'Espial';
     }
 
     // ---------------------------------------------------- menu shell
 
     _renderMenu() {
-        const vadj = this._scroll ? (this._scroll.vadjustment ?? this._scroll.vscroll?.adjustment) : null;
+        const sameView = this._lastRenderedView === this._view;
+        this._lastRenderedView = this._view;
+        const vadj = (sameView && this._scroll) ? (this._scroll.vadjustment ?? this._scroll.vscroll?.adjustment) : null;
         const scrolled = vadj?.value ?? 0;
         this._inner?.destroy();
         this.menu.removeAll();
@@ -558,7 +721,6 @@ class QuotaIndicator extends PanelMenu.Button {
         const all = this._allAccounts();
         const visible = this._visibleAccounts();
 
-        this._target = this.menu;
         this._addHeader(visible, now);
 
         const mon = Main.layoutManager.primaryMonitor;
@@ -585,7 +747,7 @@ class QuotaIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(holder);
 
         const bodyItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const body = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'esp-body'});
+        const body = vbox({x_expand: true, style_class: 'esp-body'});
         bodyItem.add_child(body);
         this._inner.addMenuItem(bodyItem);
 
@@ -594,7 +756,6 @@ class QuotaIndicator extends PanelMenu.Button {
         else
             this._renderQuotaBody(body, all, visible, now);
 
-        this._target = this.menu;
         this._addFooter(all, visible);
 
         if (scrolled > 0 && vadj !== null) {
@@ -645,7 +806,7 @@ class QuotaIndicator extends PanelMenu.Button {
             head.add_child(fullBtn);
         } else {
             head.add_child(new St.Icon({
-                gicon: Gio.icon_new_for_string(`${this._ext.path}/icons/espial-symbolic.svg`),
+                gicon: this._espialIcon,
                 icon_size: 16,
                 y_align: CENTER,
             }));
@@ -685,7 +846,7 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _addFooter(all, visible) {
-        if (this._view === 'settings')
+        if (this._view === 'settings' || this._missingBin)
             return;
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const footItem = new PopupMenu.PopupBaseMenuItem({
@@ -701,6 +862,7 @@ class QuotaIndicator extends PanelMenu.Button {
         const addBtn = new St.Button({
             child: addContent,
             style_class: 'esp-footer-btn',
+            accessible_name: 'Add account',
             can_focus: true,
             y_align: CENTER,
         });
@@ -734,8 +896,23 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _renderQuotaBody(body, all, visible, now) {
         if (this._failure) {
-            const errBox = new St.BoxLayout({vertical: true, style_class: 'esp-banner esp-banner-error'});
+            const errBox = vbox({style_class: 'esp-banner esp-banner-error', style: 'spacing: 8px;'});
             errBox.add_child(wrap(this._failure, 'esp-small esp-low-text', TEXT_W - 24));
+            if (this._missingBin) {
+                errBox.add_child(wrap('Install the espial binary into ~/.local/bin or PATH, then click Refresh.', 'esp-tiny esp-muted', TEXT_W - 24));
+                const guideBtn = new St.Button({
+                    label: 'Open Install Guide',
+                    style_class: 'esp-pill-btn',
+                    accessible_name: 'Open Espial installation guide',
+                    x_align: START,
+                    can_focus: true,
+                });
+                guideBtn.connect('clicked', () => {
+                    this.menu.close();
+                    Gio.AppInfo.launch_default_for_uri(INSTALL_DOCS_URL, null);
+                });
+                errBox.add_child(guideBtn);
+            }
             body.add_child(errBox);
             return;
         }
@@ -744,14 +921,14 @@ class QuotaIndicator extends PanelMenu.Button {
             return;
         }
         if (!all.length) {
-            const empty = new St.BoxLayout({vertical: true, style_class: 'esp-provider-card', style: 'padding: 16px;'});
+            const empty = vbox({style_class: 'esp-provider-card', style: 'padding: 16px;'});
             empty.add_child(label('No accounts configured yet', 'esp-semi'));
             empty.add_child(wrap('Click "Add account" below to connect Codex, Claude, or Z.ai, or sign in inside Antigravity.', 'esp-small esp-muted', TEXT_W - 32));
             body.add_child(empty);
             return;
         }
         if (!visible.length) {
-            const card = new St.BoxLayout({vertical: true, style_class: 'esp-provider-card', style: 'padding: 16px; spacing: 8px;'});
+            const card = vbox({style_class: 'esp-provider-card', style: 'padding: 16px; spacing: 8px;'});
             card.add_child(label('All accounts are currently hidden', 'esp-semi'));
             card.add_child(wrap('Use Settings to show one or more accounts again.', 'esp-small esp-muted', TEXT_W - 32));
             const showBtn = new St.Button({
@@ -798,7 +975,7 @@ class QuotaIndicator extends PanelMenu.Button {
         }
         if (!lines.length)
             return;
-        const card = new St.BoxLayout({vertical: true, style_class: 'esp-banner esp-banner-advice'});
+        const card = vbox({style_class: 'esp-banner esp-banner-advice'});
         card.add_child(label('RECOMMENDED SWITCH', 'esp-caption esp-warn-text'));
         for (const l of lines) {
             const row = new St.BoxLayout({style_class: 'esp-banner-row'});
@@ -818,15 +995,16 @@ class QuotaIndicator extends PanelMenu.Button {
         if (!list.length)
             return;
         list.sort((a, b) => (a.r.expires_at ?? Infinity) - (b.r.expires_at ?? Infinity));
-        const card = new St.BoxLayout({vertical: true, style_class: 'esp-banner esp-banner-resets'});
+        const card = vbox({style_class: 'esp-banner esp-banner-resets'});
         card.add_child(label('FREE RESETS', 'esp-caption esp-accent-text'));
         for (const {acc, r} of list) {
             const row = new St.BoxLayout({style_class: 'esp-banner-row', y_align: CENTER});
             const count = r.count > 1 ? `${r.count}× ` : '';
             row.add_child(label(`↺ ${acc.label}: ${count}${r.label}`, 'esp-small esp-semi', {x_expand: true}));
             if (r.expires_at) {
-                const soon = r.expires_at - now < 24 * 3600;
-                row.add_child(label(`in ${fmtDur(r.expires_at - now)}`, soon ? 'esp-small esp-warn-text' : 'esp-small esp-muted'));
+                const delta = r.expires_at - now;
+                const soon = delta < 24 * 3600;
+                row.add_child(label(fmtIn(delta), soon ? 'esp-small esp-warn-text' : 'esp-small esp-muted'));
             }
             card.add_child(row);
             if (r.note || r.usable === false) {
@@ -838,7 +1016,7 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _buildProviderCard(service, mine, now) {
-        const card = new St.BoxLayout({vertical: true, style_class: 'esp-provider-card'});
+        const card = vbox({style_class: 'esp-provider-card'});
 
         const pHead = new St.BoxLayout({style_class: 'esp-provider-head', y_align: CENTER});
         pHead.add_child(label(service.title.toUpperCase(), 'esp-caption esp-muted', {x_expand: true}));
@@ -875,15 +1053,16 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _buildAccountBlock(acc, now) {
-        const wrapBox = new St.BoxLayout({vertical: true, style_class: 'esp-account-wrap'});
+        const wrapBox = vbox({style_class: 'esp-account-wrap'});
         const open = this._expanded.has(acc.id);
 
         const btn = new St.Button({
             style_class: 'esp-account',
+            accessible_name: `${acc.label} quota details`,
             can_focus: true,
             x_expand: true,
         });
-        const col = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'esp-account-col'});
+        const col = vbox({x_expand: true, style_class: 'esp-account-col'});
 
         const top = new St.BoxLayout({style_class: 'esp-row-top', y_align: CENTER});
         top.add_child(this._statusDot(acc));
@@ -929,7 +1108,7 @@ class QuotaIndicator extends PanelMenu.Button {
         wrapBox.add_child(btn);
 
         if (acc.error) {
-            const errBox = new St.BoxLayout({vertical: true, style_class: 'esp-banner esp-banner-error'});
+            const errBox = vbox({style_class: 'esp-banner esp-banner-error'});
             const errRow = new St.BoxLayout({style_class: 'esp-banner-row', y_align: CENTER});
             errRow.add_child(warnIcon(13, 'esp-low-text'));
             errRow.add_child(wrap(plainError(acc.error), 'esp-small esp-low-text', TEXT_W - 60));
@@ -938,6 +1117,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 const signBtn = new St.Button({
                     label: 'Sign in again',
                     style_class: 'esp-pill-btn',
+                    accessible_name: `Sign in again to ${acc.label}`,
                     x_align: START,
                     can_focus: true,
                 });
@@ -974,8 +1154,7 @@ class QuotaIndicator extends PanelMenu.Button {
         const hasErr = Boolean(acc.error);
 
         for (const [title, w] of [['5-hour', w5], ['Weekly', ww]]) {
-            const meter = new St.BoxLayout({
-                vertical: true,
+            const meter = vbox({
                 style_class: 'esp-meter',
                 style: `width: ${METER_W}px;`,
             });
@@ -1009,15 +1188,22 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _buildDetails(acc, now) {
-        const box = new St.BoxLayout({vertical: true, style_class: 'esp-details'});
+        const box = vbox({style_class: 'esp-details'});
         const hasErr = Boolean(acc.error);
 
         if (acc.offline && !acc.updated_at) {
             box.add_child(wrap('Not seen yet. Switch to this account in Antigravity once to populate quota.', 'esp-small esp-muted', TEXT_W - 64));
         } else {
-            for (const w of (acc.windows ?? []).filter(isMain)) {
+            const mainWindows = (acc.windows ?? []).filter(isMain);
+            let lastGroup = Symbol('init');
+            const showGroupHeader = mainWindows.some(w => Boolean(w.group));
+            for (const w of mainWindows) {
+                if (showGroupHeader && w.group !== lastGroup) {
+                    lastGroup = w.group;
+                    box.add_child(label((w.group ?? 'Main').toUpperCase(), 'esp-caption esp-muted'));
+                }
                 const row = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
-                const title = `${w.group ? `${w.group} ` : ''}${w.name === '5h' ? '5-HOUR' : 'WEEKLY'}`;
+                const title = w.name === '5h' ? '5-HOUR' : 'WEEKLY';
                 row.add_child(label(title, 'esp-caption esp-subtle', {style: `width: ${FACT_LABEL_W}px;`}));
 
                 let when = 'No reset time';
@@ -1025,13 +1211,13 @@ class QuotaIndicator extends PanelMenu.Button {
                     when = 'Full';
                 else if (w.resets_at && !(hasErr && w.resets_at <= now))
                     when = `Resets ${fmtClock(w.resets_at)}`;
-                row.add_child(label(when, 'esp-tiny esp-muted', {style: 'width: 120px;'}));
+                row.add_child(label(when, 'esp-tiny esp-muted', {style: 'width: 118px;'}));
 
                 const f = forecast(w, now);
                 if (w.detail)
-                    row.add_child(label(w.detail, 'esp-tiny esp-muted', {x_expand: true}));
+                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 202, {x_expand: true}));
                 else if (f && !acc.offline && !hasErr)
-                    row.add_child(label(f.text, `esp-tiny ${f.cls}`, {x_expand: true}));
+                    row.add_child(wrap(f.text, `esp-tiny ${f.cls}`, TEXT_W - FACT_LABEL_W - 202, {x_expand: true}));
                 box.add_child(row);
             }
 
@@ -1042,10 +1228,10 @@ class QuotaIndicator extends PanelMenu.Button {
                 row.add_child(label(pct(w.left_pct), `esp-tiny esp-semi esp-${level(w.left_pct)}-text`));
                 const info = [
                     w.detail,
-                    w.resets_at && !(hasErr && w.resets_at <= now) ? `in ${fmtDur(w.resets_at - now)}` : null,
+                    w.resets_at && !(hasErr && w.resets_at <= now) ? fmtIn(w.resets_at - now) : null,
                 ].filter(Boolean).join(' · ');
                 if (info)
-                    row.add_child(label(info, 'esp-tiny esp-muted', {x_expand: true}));
+                    row.add_child(wrap(info, 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 180, {x_expand: true}));
                 box.add_child(row);
             }
 
@@ -1058,7 +1244,7 @@ class QuotaIndicator extends PanelMenu.Button {
                     bits.push(`expires ${fmtClock(p.expires_at)}`);
                 if (p.usable === false)
                     bits.push('not usable yet');
-                row.add_child(label(bits.join(' · '), 'esp-tiny esp-muted', {x_expand: true}));
+                row.add_child(wrap(bits.join(' · '), 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 70, {x_expand: true}));
                 box.add_child(row);
                 if (p.note) {
                     const noteRow = new St.BoxLayout({style_class: 'esp-fact'});
@@ -1085,6 +1271,7 @@ class QuotaIndicator extends PanelMenu.Button {
         const hideBtn = new St.Button({
             child: hideContent,
             style_class: 'esp-small-btn',
+            accessible_name: `Hide ${acc.label}`,
             can_focus: true,
             y_align: CENTER,
         });
@@ -1098,7 +1285,7 @@ class QuotaIndicator extends PanelMenu.Button {
     // ---------------------------------------------------- inline quick settings view
 
     _renderSettingsBody(body, all) {
-        const accCard = new St.BoxLayout({vertical: true, style_class: 'esp-settings-card'});
+        const accCard = vbox({style_class: 'esp-settings-card'});
         accCard.add_child(label('ACCOUNTS VISIBILITY', 'esp-caption esp-muted'));
         accCard.add_child(wrap('Hidden accounts are omitted from the top bar, menu, alerts, and background polling.', 'esp-tiny esp-subtle', TEXT_W - 28));
 
@@ -1112,32 +1299,46 @@ class QuotaIndicator extends PanelMenu.Button {
                 accCard.add_child(label(s.title, 'esp-tiny esp-semi esp-muted', {style: 'padding-top: 4px;'}));
                 for (const acc of mine) {
                     const row = new St.BoxLayout({style_class: 'esp-settings-row', y_align: CENTER});
-                    const info = new St.BoxLayout({vertical: true, x_expand: true});
+                    const info = vbox({x_expand: true});
                     info.add_child(label(acc.label, 'esp-small esp-semi'));
                     const sub = [acc.id, acc.plan].filter(Boolean).join(' · ');
                     info.add_child(label(sub, 'esp-tiny esp-subtle'));
                     row.add_child(info);
-                    row.add_child(makeSwitch(!acc.hidden, show => this._setAccountHidden(acc, !show)));
+                    row.add_child(makeSwitch(
+                        !acc.hidden,
+                        `Show ${acc.label}`,
+                        show => this._setAccountHidden(acc, !show)
+                    ));
                     accCard.add_child(row);
                 }
             }
         }
         body.add_child(accCard);
 
-        const barCard = new St.BoxLayout({vertical: true, style_class: 'esp-settings-card'});
+        const barCard = vbox({style_class: 'esp-settings-card'});
         barCard.add_child(label('TOP BAR', 'esp-caption esp-muted'));
 
         const curStyle = this._settings.get_string('panel-style');
         barCard.add_child(label('Display style', 'esp-tiny esp-subtle'));
         const styleSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
+        const styleBtns = [];
         for (const [id, text] of [['both', '5h / Wk'], ['min', 'Min %'], ['dots', 'Dots'], ['icon', 'Icon']]) {
             const b = new St.Button({
                 label: text,
                 style_class: curStyle === id ? 'esp-seg-btn esp-seg-btn-active' : 'esp-seg-btn esp-muted',
+                accessible_name: `Top bar display style: ${text}`,
                 x_expand: true,
                 can_focus: true,
             });
-            b.connect('clicked', () => this._settings.set_string('panel-style', id));
+            styleBtns.push([id, b]);
+            b.connect('clicked', () => {
+                for (const [otherId, otherBtn] of styleBtns) {
+                    otherBtn.style_class = otherId === id
+                        ? 'esp-seg-btn esp-seg-btn-active'
+                        : 'esp-seg-btn esp-muted';
+                }
+                this._settings.set_string('panel-style', id);
+            });
             styleSeg.add_child(b);
         }
         barCard.add_child(styleSeg);
@@ -1149,6 +1350,7 @@ class QuotaIndicator extends PanelMenu.Button {
             const b = new St.Button({
                 label: text,
                 style_class: curPos === id ? 'esp-seg-btn esp-seg-btn-active' : 'esp-seg-btn esp-muted',
+                accessible_name: `Panel position: ${text}`,
                 x_expand: true,
                 can_focus: true,
             });
@@ -1158,7 +1360,7 @@ class QuotaIndicator extends PanelMenu.Button {
         barCard.add_child(posSeg);
         body.add_child(barCard);
 
-        const optCard = new St.BoxLayout({vertical: true, style_class: 'esp-settings-card'});
+        const optCard = vbox({style_class: 'esp-settings-card'});
         optCard.add_child(label('OPTIONS', 'esp-caption esp-muted'));
 
         const toggles = [
@@ -1169,7 +1371,7 @@ class QuotaIndicator extends PanelMenu.Button {
         for (const [key, text] of toggles) {
             const row = new St.BoxLayout({style_class: 'esp-settings-row', y_align: CENTER});
             row.add_child(label(text, 'esp-small', {x_expand: true}));
-            row.add_child(makeSwitch(this._settings.get_boolean(key), val => {
+            row.add_child(makeSwitch(this._settings.get_boolean(key), text, val => {
                 this._settings.set_boolean(key, val);
             }));
             optCard.add_child(row);
@@ -1178,16 +1380,21 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _setAccountHidden(acc, hidden) {
+        const prevHidden = acc.hidden;
         acc.hidden = hidden;
         if (this._data)
             this._data.hidden_count = this._allAccounts().filter(a => a.hidden).length;
-        this._render();
+        this._renderPanel();
+        if (this.menu.isOpen && this._view !== 'settings')
+            this._renderMenu();
 
-        this._run([hidden ? 'hide' : 'show', acc.id], (_out, err) => {
-            if (err) {
-                acc.hidden = !hidden;
+        this._run([hidden ? 'hide' : 'show', acc.id], (ok, _out, err) => {
+            if (!ok) {
+                acc.hidden = prevHidden;
+                if (this._data)
+                    this._data.hidden_count = this._allAccounts().filter(a => a.hidden).length;
                 this._render();
-                Main.notify('Espial', `Couldn't update ${acc.label}: ${err.trim()}`);
+                Main.notify('Espial', `Couldn't update ${acc.label}: ${(err || 'command failed').trim()}`);
                 return;
             }
             if (!hidden) {
@@ -1200,9 +1407,18 @@ class QuotaIndicator extends PanelMenu.Button {
 
     destroy() {
         this._cancellable.cancel();
-        if (this._timer) {
-            GLib.source_remove(this._timer);
-            this._timer = 0;
+        for (const p of this._procs) {
+            try {
+                p.force_exit();
+            } catch {
+                // ignore
+            }
+        }
+        this._procs.clear();
+        this._stopUiTick();
+        if (this._resetTimer) {
+            GLib.source_remove(this._resetTimer);
+            this._resetTimer = 0;
         }
         if (this._monitorDebounceId) {
             GLib.source_remove(this._monitorDebounceId);
@@ -1212,9 +1428,15 @@ class QuotaIndicator extends PanelMenu.Button {
             GLib.source_remove(this._scrollIdleId);
             this._scrollIdleId = 0;
         }
-        for (const m of this._monitors)
-            m.cancel();
+        for (const {mon, sig} of this._monitors) {
+            mon.disconnect(sig);
+            mon.cancel();
+        }
         this._monitors = [];
+        if (this._openStateSig) {
+            this.menu.disconnect(this._openStateSig);
+            this._openStateSig = 0;
+        }
         if (this._ifaceSig) {
             this._ifaceSettings.disconnect(this._ifaceSig);
             this._ifaceSig = 0;
@@ -1227,6 +1449,12 @@ class QuotaIndicator extends PanelMenu.Button {
             this._settings.disconnect(this._settingsSig);
             this._settingsSig = 0;
         }
+        this._ifaceSettings = null;
+        this._settings = null;
+        this._ext = null;
+        this._data = null;
+        this._inner = null;
+        this._scroll = null;
         super.destroy();
     }
 });

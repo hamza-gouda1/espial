@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Test driver for dev/shelltest/run.sh: logs the panel and menu text, opens the menu,
 // expands accounts matching $ESPIAL_TEST_EXPAND, optionally opens settings ($ESPIAL_TEST_SETTINGS=1),
 // and saves screenshots to $ESPIAL_TEST_OUT.
@@ -45,26 +47,34 @@ export default class extends Extension {
         const out = GLib.getenv('ESPIAL_TEST_OUT');
         const expand = GLib.getenv('ESPIAL_TEST_EXPAND');
         const openSettings = GLib.getenv('ESPIAL_TEST_SETTINGS') === '1';
+        this._timers = new Set();
+        const later = (secs, fn) => {
+            const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, secs, () => {
+                this._timers.delete(id);
+                fn();
+                return GLib.SOURCE_REMOVE;
+            });
+            this._timers.add(id);
+        };
 
-        this._id = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 8, () => {
+        later(8000, () => {
             Main.overview.hide();
             const ind = Main.panel.statusArea['espial@hamza-gouda'];
             if (!ind) {
                 console.log('ESPIAL-TEST indicator missing');
-                return GLib.SOURCE_REMOVE;
+                return;
             }
             console.log(`ESPIAL-TEST panel: ${texts(ind).join(' | ')}`);
             ind.menu.open(false);
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            later(1500, () => {
                 console.log(`ESPIAL-TEST menu: ${texts(ind.menu.box).join(' | ')}`);
                 shot(`${out}/menu.png`, () => {
                     if (openSettings) {
                         const gear = findActors(ind.menu.box, 'esp-settings-btn')[0];
                         if (gear)
                             gear.emit('clicked', 1);
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
+                        later(800, () => {
                             shot(`${out}/menu-settings.png`, () => console.log('ESPIAL-TEST done'));
-                            return GLib.SOURCE_REMOVE;
                         });
                         return;
                     }
@@ -75,19 +85,17 @@ export default class extends Extension {
                                 btn.activate();
                         }
                     }
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
+                    later(800, () => {
                         shot(`${out}/menu-expanded.png`, () => console.log('ESPIAL-TEST done'));
-                        return GLib.SOURCE_REMOVE;
                     });
                 });
-                return GLib.SOURCE_REMOVE;
             });
-            return GLib.SOURCE_REMOVE;
         });
     }
 
     disable() {
-        if (this._id)
-            GLib.source_remove(this._id);
+        for (const id of this._timers ?? [])
+            GLib.source_remove(id);
+        this._timers?.clear();
     }
 }

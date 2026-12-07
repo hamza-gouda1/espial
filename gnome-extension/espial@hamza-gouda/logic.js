@@ -67,7 +67,9 @@ export function panelNumbers(acc) {
         .map(n => windowOf(acc, g, n))
         .filter(Boolean)
         .map(w => Math.round(w.left_pct));
-    return v.length ? `${v.join('/')}%` : pct(acc.headroom);
+    if (v.length)
+        return `${v.join('/')}%`;
+    return hasCachedQuota(acc) ? pct(acc.headroom) : '—';
 }
 
 /** Pick the best visible account for a service, falling back to cached numbers on transient errors. */

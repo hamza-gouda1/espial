@@ -1,7 +1,7 @@
 {
   "uuid": "espial@hamza-gouda",
   "name": "Espial",
-  "description": "Live quota monitor for Codex, Antigravity, Claude, and Z.ai in the GNOME top bar: dual 5-hour and weekly meters, reset countdowns, alerts, and account visibility settings.",
+  "description": "Live quota monitor for Codex, Antigravity, Claude, and Z.ai in the GNOME top bar: dual 5-hour and weekly meters, reset countdowns, alerts, and account visibility settings. Requires the companion `espial` CLI/daemon.",
   "settings-schema": "org.gnome.shell.extensions.espial",
   "url": "https://github.com/hamza-gouda1/espial",
   "shell-version": [
@@ -11,5 +11,5 @@
     "48",
     "49"
   ],
-  "version": 1
+  "version-name": "0.2.0"
 }
