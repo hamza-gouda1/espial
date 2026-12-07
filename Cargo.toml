@@ -6,8 +6,20 @@ description = "Live quota monitor for every AI subscription account at once"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hamza-gouda1/espial"
 readme = "README.md"
+rust-version = "1.89"
 keywords = ["cli", "gnome", "quota", "monitor", "ai"]
 categories = ["command-line-utilities"]
+include = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md",
+    "src/**",
+    "tests/mcp_stdio.rs",
+    "tests/cli_integration.rs",
+    "systemd/espial.service",
+]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

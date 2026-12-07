@@ -9,6 +9,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 import re
 import shutil
 import subprocess
@@ -25,11 +26,31 @@ BINARY_ARCHIVE_DOCS = ("LICENSE", "README.md", "CHANGELOG.md", "systemd/espial.s
 
 
 def verify_version_sync(repo: Path, tag: str | None = None) -> str:
-    """Verify Cargo.toml package version matches CHANGELOG.md and an optional vMAJOR.MINOR.PATCH tag."""
+    """Verify Cargo.toml matches Cargo.lock, metadata.json, CHANGELOG.md, and optional tag."""
     cargo_path = repo / "Cargo.toml"
+    lock_path = repo / "Cargo.lock"
+    meta_path = repo / EXT_REL_DIR / "metadata.json"
     changelog_path = repo / "CHANGELOG.md"
     cargo_data = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
     version = cargo_data["package"]["version"]
+
+    lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    lock_versions = [
+        pkg.get("version")
+        for pkg in lock_data.get("package", [])
+        if pkg.get("name") == cargo_data["package"]["name"]
+    ]
+    if lock_versions != [version]:
+        raise ValueError(
+            f"Cargo.lock version {lock_versions!r} does not match Cargo.toml version {version!r}"
+        )
+
+    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_version = meta_data.get("version-name")
+    if meta_version != version:
+        raise ValueError(
+            f"metadata.json version-name {meta_version!r} does not match Cargo.toml version {version!r}"
+        )
 
     changelog_text = changelog_path.read_text(encoding="utf-8")
     pattern = rf"^## \[{re.escape(version)}\]"
@@ -80,10 +101,18 @@ def build_source_archive(repo: Path, ref: str, version: str, output: Path) -> Pa
     return archive
 
 
-def build_extension_zip(repo: Path, ref: str, version: str, output: Path) -> Path:
-    """Create a deterministic GNOME Shell extension zip with compiled GSettings schema."""
+def build_extension_zip(
+    repo: Path,
+    ref: str,
+    version: str,
+    output: Path,
+    *,
+    ego: bool = False,
+) -> Path:
+    """Create a deterministic GNOME Shell extension zip (with compiled schemas unless ego=True)."""
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f"{EXT_UUID}-{version}.shell-extension.zip"
+    suffix = "ego.zip" if ego else "shell-extension.zip"
+    archive = output / f"{EXT_UUID}-{version}.{suffix}"
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         tar_bytes = subprocess.run(
@@ -96,13 +125,16 @@ def build_extension_zip(repo: Path, ref: str, version: str, output: Path) -> Pat
             tf.extractall(tmp, filter="data")
 
         ext_root = tmp / EXT_REL_DIR
-        subprocess.run(
-            ["glib-compile-schemas", "--strict", str(ext_root / "schemas")],
-            check=True,
-        )
+        compile_cmd = ["glib-compile-schemas", "--strict"]
+        if ego:
+            compile_cmd.append("--dry-run")
+        compile_cmd.append(str(ext_root / "schemas"))
+        subprocess.run(compile_cmd, check=True)
 
         files = sorted(
-            p for p in ext_root.rglob("*") if p.is_file()
+            p
+            for p in ext_root.rglob("*")
+            if p.is_file() and not (ego and p.name == "gschemas.compiled")
         )
         with zipfile.ZipFile(
             archive,
@@ -114,7 +146,8 @@ def build_extension_zip(repo: Path, ref: str, version: str, output: Path) -> Pat
                 rel = file_path.relative_to(ext_root).as_posix()
                 info = zipfile.ZipInfo(filename=rel, date_time=FIXED_ZIP_DATE)
                 info.compress_type = zipfile.ZIP_DEFLATED
-                mode = file_path.stat().st_mode & 0o777
+                info.create_system = 3
+                mode = 0o755 if (file_path.stat().st_mode & 0o111) else 0o644
                 info.external_attr = (0o100000 | mode) << 16
                 zf.writestr(info, file_path.read_bytes())
 
@@ -210,9 +243,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--arch", default="x86_64-linux-gnu", help="Target arch label for binary archive")
     parser.add_argument("--out", type=Path, default=Path("dist"), help="Output directory")
     parser.add_argument(
+        "--ego",
+        action="store_true",
+        help="Also build an extensions.gnome.org zip without schemas/gschemas.compiled",
+    )
+    parser.add_argument(
         "--check-sync",
         action="store_true",
-        help="Verify Cargo.toml and CHANGELOG.md versions match (and --tag if given), then exit",
+        help="Verify Cargo.toml, Cargo.lock, metadata.json, and CHANGELOG.md versions match (and --tag if given), then exit",
     )
     args = parser.parse_args(argv)
 
@@ -242,6 +280,8 @@ def main(argv: list[str] | None = None) -> None:
         build_source_archive(repo, ref, version, output),
         build_extension_zip(repo, ref, version, output),
     ]
+    if args.ego:
+        artifacts.append(build_extension_zip(repo, ref, version, output, ego=True))
     if args.binary is not None:
         bin_path = args.binary if args.binary.is_absolute() else (repo / args.binary)
         artifacts.append(build_binary_archive(repo, ref, version, bin_path, args.arch, output))

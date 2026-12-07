@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,33 @@ class ReleaseArchiveTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             release_archive.verify_version_sync(REPO_ROOT, "v9.9.9")
 
+    def test_rejects_mismatched_metadata_or_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_repo = Path(tmpdir)
+            for rel in ("Cargo.toml", "Cargo.lock", "CHANGELOG.md"):
+                shutil.copy2(REPO_ROOT / rel, fake_repo / rel)
+            ext_dir = fake_repo / "gnome-extension" / "espial@hamza-gouda"
+            ext_dir.parent.mkdir(parents=True)
+            shutil.copytree(REPO_ROOT / "gnome-extension" / "espial@hamza-gouda", ext_dir)
+
+            meta_path = ext_dir / "metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            orig_meta = meta_path.read_text(encoding="utf-8")
+            meta["version-name"] = "0.0.1"
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "metadata.json"):
+                release_archive.verify_version_sync(fake_repo)
+            meta_path.write_text(orig_meta, encoding="utf-8")
+
+            lock_path = fake_repo / "Cargo.lock"
+            lock_text = lock_path.read_text(encoding="utf-8")
+            lock_path.write_text(
+                lock_text.replace('name = "espial"\nversion = "', 'name = "espial"\nversion = "99.'),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Cargo.lock"):
+                release_archive.verify_version_sync(fake_repo)
+
     def test_deterministic_archives_from_temp_tag(self) -> None:
         version = release_archive.verify_version_sync(REPO_ROOT)
         tag = f"v{version}"
@@ -38,7 +66,7 @@ class ReleaseArchiveTest(unittest.TestCase):
             fake_repo = tmp / "repo"
             fake_repo.mkdir()
 
-            for rel in ("Cargo.toml", "CHANGELOG.md", "LICENSE", "README.md"):
+            for rel in ("Cargo.toml", "Cargo.lock", "CHANGELOG.md", "LICENSE", "README.md"):
                 shutil.copy2(REPO_ROOT / rel, fake_repo / rel)
             (fake_repo / "systemd").mkdir()
             shutil.copy2(REPO_ROOT / "systemd" / "espial.service", fake_repo / "systemd" / "espial.service")
@@ -72,6 +100,7 @@ class ReleaseArchiveTest(unittest.TestCase):
                 artifacts = [
                     release_archive.build_source_archive(fake_repo, ref, version, out),
                     release_archive.build_extension_zip(fake_repo, ref, version, out),
+                    release_archive.build_extension_zip(fake_repo, ref, version, out, ego=True),
                     release_archive.build_binary_archive(
                         fake_repo,
                         ref,
@@ -85,9 +114,10 @@ class ReleaseArchiveTest(unittest.TestCase):
 
             src_name = f"espial-{version}.tar.gz"
             ext_name = f"espial@hamza-gouda-{version}.shell-extension.zip"
+            ego_name = f"espial@hamza-gouda-{version}.ego.zip"
             bin_name = f"espial-{version}-x86_64-linux-gnu.tar.gz"
 
-            for fname in (src_name, ext_name, bin_name, "SHA256SUMS"):
+            for fname in (src_name, ext_name, ego_name, bin_name, "SHA256SUMS"):
                 self.assertEqual((out1 / fname).read_bytes(), (out2 / fname).read_bytes(), fname)
 
             with zipfile.ZipFile(out1 / ext_name) as zf:
@@ -101,6 +131,14 @@ class ReleaseArchiveTest(unittest.TestCase):
                     "schemas/gschemas.compiled",
                 ):
                     self.assertIn(required, names)
+                for zi in zf.infolist():
+                    self.assertEqual(zi.create_system, 3)
+                    self.assertEqual((zi.external_attr >> 16) & 0o777, 0o644)
+
+            with zipfile.ZipFile(out1 / ego_name) as zf:
+                ego_names = set(zf.namelist())
+                self.assertIn("metadata.json", ego_names)
+                self.assertNotIn("schemas/gschemas.compiled", ego_names)
 
             with tarfile.open(out1 / bin_name, "r:gz") as tf:
                 members = {m.name: m for m in tf.getmembers()}

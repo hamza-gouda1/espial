@@ -10,10 +10,10 @@ echo "==> Rust format"
 cargo fmt --all -- --check
 
 echo "==> Rust clippy"
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
 echo "==> Rust tests"
-cargo test --all-targets
+cargo test --locked --all-targets
 
 echo "==> Extension JS syntax"
 for f in gnome-extension/espial@hamza-gouda/*.js tests/*.mjs; do
@@ -30,11 +30,15 @@ echo "==> Install/uninstall smoke test"
 bash tests/test_install.sh
 
 echo "==> Release archive & version sync tests"
+python3 -m py_compile dev/release_archive.py tests/test_release_archive.py
 python3 -m unittest tests/test_release_archive.py -v
 
 if command -v shellcheck >/dev/null 2>&1; then
     echo "==> shellcheck"
     shellcheck -S warning install.sh uninstall.sh dev/check.sh dev/shelltest/run.sh tests/test_install.sh
+elif [ "${CI:-}" = "true" ]; then
+    echo "==> shellcheck is required in CI but not installed" >&2
+    exit 1
 else
     echo "==> shellcheck not installed (skipped)"
 fi

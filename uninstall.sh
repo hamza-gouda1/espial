@@ -35,19 +35,22 @@ if command -v gnome-extensions >/dev/null 2>&1; then
     gnome-extensions disable "$ext_id" >/dev/null 2>&1 || true
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user disable --now espial.service >/dev/null 2>&1 || true
 fi
 
 rm -f "$service_path" "$bin_path"
 rm -rf "$ext_dest"
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
 fi
 
 if [ "$purge" -eq 1 ]; then
     rm -rf "$cfg_dir" "$data_dir"
+    if command -v secret-tool >/dev/null 2>&1; then
+        secret-tool clear service espial >/dev/null 2>&1 || true
+    fi
     echo "Removed Espial and purged ${cfg_dir} and ${data_dir}."
 else
     echo "Removed Espial binary, service, and GNOME extension."
