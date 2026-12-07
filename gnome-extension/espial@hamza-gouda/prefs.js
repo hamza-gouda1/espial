@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Adw from 'gi://Adw';
+import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
@@ -35,12 +36,20 @@ const INTERVALS = [
     {secs: 900, label: '15 minutes'},
 ];
 
+const REPO_INSTALL_URL = 'https://github.com/hamza-gouda1/espial#installation';
+
 function findBin() {
     return GLib.find_program_in_path('espial') ??
         GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'espial']);
 }
 
-function runAsync(bin, args, cancellable) {
+function isCancelled(err) {
+    return Boolean(err?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED));
+}
+
+function runAsync(bin, args, cancellable, procs) {
+    if (cancellable?.is_cancelled())
+        return Promise.reject(new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED, 'Cancelled'));
     return new Promise((resolve, reject) => {
         let proc;
         try {
@@ -52,13 +61,43 @@ function runAsync(bin, args, cancellable) {
             reject(e);
             return;
         }
+        procs?.add(proc);
         proc.communicate_utf8_async(null, cancellable, (p, res) => {
+            procs?.delete(proc);
             try {
                 const [, out, err] = p.communicate_utf8_finish(res);
                 if (p.get_successful())
                     resolve(out ?? '');
                 else
-                    reject(new Error(err?.trim() || `exit ${p.get_exit_status()}`));
+                    reject(new Error(err?.trim() || out?.trim() || `exit ${p.get_exit_status()}`));
+            } catch (e) {
+                reject(e);
+            }
+        });
+    });
+}
+
+function querySystemdState(cancellable, procs) {
+    if (cancellable?.is_cancelled())
+        return Promise.reject(new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED, 'Cancelled'));
+    return new Promise((resolve, reject) => {
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(
+                ['systemctl', '--user', 'is-active', 'espial.service'],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            );
+        } catch (e) {
+            reject(e);
+            return;
+        }
+        procs?.add(proc);
+        proc.communicate_utf8_async(null, cancellable, (p, res) => {
+            procs?.delete(proc);
+            try {
+                const [, out, err] = p.communicate_utf8_finish(res);
+                const state = (out || err || '').trim() || (p.get_successful() ? 'active' : 'inactive');
+                resolve(state);
             } catch (e) {
                 reject(e);
             }
@@ -81,9 +120,27 @@ export default class EspialPreferences extends ExtensionPreferences {
         const settings = this.getSettings();
         const bin = findBin();
         const cancellable = new Gio.Cancellable();
+        const procs = new Set();
+        const disposables = [];
         window.set_default_size(620, 680);
         window.connect('close-request', () => {
             cancellable.cancel();
+            for (const proc of procs) {
+                try {
+                    proc.force_exit();
+                } catch {
+                    // ignore already-exited subprocess
+                }
+            }
+            procs.clear();
+            for (const dispose of disposables) {
+                try {
+                    dispose();
+                } catch {
+                    // ignore disconnected signal
+                }
+            }
+            disposables.length = 0;
             return false;
         });
 
@@ -99,11 +156,11 @@ export default class EspialPreferences extends ExtensionPreferences {
         window.add(accountsPage);
         window.add(appearancePage);
 
-        this._buildAppearancePage(appearancePage, settings);
-        this._buildAccountsPage(accountsPage, window, bin, cancellable);
+        this._buildAppearancePage(appearancePage, settings, disposables);
+        this._buildAccountsPage(accountsPage, window, bin, cancellable, procs);
     }
 
-    _buildAppearancePage(page, settings) {
+    _buildAppearancePage(page, settings, disposables) {
         const barGroup = new Adw.PreferencesGroup({
             title: 'Top Bar',
             description: 'Customize how Espial appears in the GNOME top panel.',
@@ -112,33 +169,60 @@ export default class EspialPreferences extends ExtensionPreferences {
 
         const posRow = new Adw.ComboRow({
             title: 'Panel position',
+            use_markup: false,
             model: Gtk.StringList.new(PANEL_POSITIONS.map(p => p.label)),
         });
-        const curPos = Math.max(0, PANEL_POSITIONS.findIndex(p => p.id === settings.get_string('panel-position')));
-        posRow.selected = curPos;
+        const syncPos = () => Math.max(0, PANEL_POSITIONS.findIndex(p => p.id === settings.get_string('panel-position')));
+        posRow.selected = syncPos();
+        let posSyncing = false;
         posRow.connect('notify::selected', () => {
+            if (posSyncing)
+                return;
             const picked = PANEL_POSITIONS[posRow.selected];
-            if (picked)
+            if (picked && settings.get_string('panel-position') !== picked.id)
                 settings.set_string('panel-position', picked.id);
         });
+        const posChangedId = settings.connect('changed::panel-position', () => {
+            posSyncing = true;
+            try {
+                posRow.selected = syncPos();
+            } finally {
+                posSyncing = false;
+            }
+        });
+        disposables.push(() => settings.disconnect(posChangedId));
         barGroup.add(posRow);
 
         const styleRow = new Adw.ComboRow({
             title: 'Display style',
+            use_markup: false,
             model: Gtk.StringList.new(PANEL_STYLES.map(s => s.label)),
         });
-        const curStyle = Math.max(0, PANEL_STYLES.findIndex(s => s.id === settings.get_string('panel-style')));
-        styleRow.selected = curStyle;
+        const syncStyle = () => Math.max(0, PANEL_STYLES.findIndex(s => s.id === settings.get_string('panel-style')));
+        styleRow.selected = syncStyle();
+        let styleSyncing = false;
         styleRow.connect('notify::selected', () => {
+            if (styleSyncing)
+                return;
             const picked = PANEL_STYLES[styleRow.selected];
-            if (picked)
+            if (picked && settings.get_string('panel-style') !== picked.id)
                 settings.set_string('panel-style', picked.id);
         });
+        const styleChangedId = settings.connect('changed::panel-style', () => {
+            styleSyncing = true;
+            try {
+                styleRow.selected = syncStyle();
+            } finally {
+                styleSyncing = false;
+            }
+        });
+        disposables.push(() => settings.disconnect(styleChangedId));
         barGroup.add(styleRow);
 
         const resetsRow = new Adw.SwitchRow({
             title: 'Show free resets badge',
             subtitle: 'Display the ↺ count when usable free resets are available',
+            use_markup: false,
         });
         settings.bind('show-panel-resets', resetsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         barGroup.add(resetsRow);
@@ -151,9 +235,42 @@ export default class EspialPreferences extends ExtensionPreferences {
         const paceRow = new Adw.SwitchRow({
             title: 'Show even-pace markers',
             subtitle: 'Draw a tick showing where an even usage pace would be',
+            use_markup: false,
         });
         settings.bind('show-pace-ticks', paceRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         menuGroup.add(paceRow);
+
+        const maxHeightRow = new Adw.SpinRow({
+            title: 'Maximum menu height',
+            subtitle: 'Maximum scroll height of the popup menu in pixels',
+            use_markup: false,
+            digits: 0,
+            adjustment: new Gtk.Adjustment({
+                lower: 360,
+                upper: 1000,
+                step_increment: 20,
+                page_increment: 60,
+                value: settings.get_int('menu-max-height'),
+            }),
+        });
+        let heightSyncing = false;
+        maxHeightRow.connect('notify::value', () => {
+            if (heightSyncing)
+                return;
+            const next = Math.round(maxHeightRow.value);
+            if (next >= 360 && next <= 1000 && settings.get_int('menu-max-height') !== next)
+                settings.set_int('menu-max-height', next);
+        });
+        const heightChangedId = settings.connect('changed::menu-max-height', () => {
+            heightSyncing = true;
+            try {
+                maxHeightRow.value = settings.get_int('menu-max-height');
+            } finally {
+                heightSyncing = false;
+            }
+        });
+        disposables.push(() => settings.disconnect(heightChangedId));
+        menuGroup.add(maxHeightRow);
 
         const notifGroup = new Adw.PreferencesGroup({
             title: 'Notifications',
@@ -163,6 +280,7 @@ export default class EspialPreferences extends ExtensionPreferences {
         const masterRow = new Adw.SwitchRow({
             title: 'Desktop notifications',
             subtitle: 'Alert when quota drops low, resets, or needs re-authentication',
+            use_markup: false,
         });
         settings.bind('notifications-enabled', masterRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         notifGroup.add(masterRow);
@@ -173,200 +291,444 @@ export default class EspialPreferences extends ExtensionPreferences {
             {key: 'notify-auth', title: 'Sign-in required alerts', subtitle: 'Alert when an account session expires'},
         ];
         for (const item of subNotifs) {
-            const row = new Adw.SwitchRow({title: item.title, subtitle: item.subtitle});
+            const row = new Adw.SwitchRow({
+                title: item.title,
+                subtitle: item.subtitle,
+                use_markup: false,
+            });
             settings.bind(item.key, row, 'active', Gio.SettingsBindFlags.DEFAULT);
             settings.bind('notifications-enabled', row, 'sensitive', Gio.SettingsBindFlags.GET);
             notifGroup.add(row);
         }
     }
 
-    async _buildAccountsPage(page, window, bin, cancellable) {
-        const statusGroup = new Adw.PreferencesGroup();
-        const loadingRow = new Adw.ActionRow({
-            title: 'Loading accounts…',
-            subtitle: 'Reading local espial configuration',
-        });
-        statusGroup.add(loadingRow);
-        page.add(statusGroup);
-
-        let data;
-        try {
-            const out = await runAsync(bin, ['--json', '--cached', '--all'], cancellable);
-            data = JSON.parse(out);
-        } catch (e) {
-            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                return;
-            loadingRow.title = 'Could not load espial accounts';
-            loadingRow.subtitle = e.message;
-            return;
-        }
-
-        page.remove(statusGroup);
-        const accounts = data.accounts ?? [];
-
+    async _buildAccountsPage(page, window, bin, cancellable, procs) {
         const toast = msg => {
             try {
-                window.add_toast(new Adw.Toast({title: msg}));
+                window.add_toast(new Adw.Toast({title: msg, use_markup: false}));
             } catch {
                 // fallback if toast fails
             }
         };
 
-        if (!accounts.length) {
-            const emptyGroup = new Adw.PreferencesGroup({title: 'Configured Accounts'});
-            emptyGroup.add(new Adw.ActionRow({
-                title: 'No accounts yet',
-                subtitle: 'Run `espial add` in a terminal to add your first account.',
-            }));
-            page.add(emptyGroup);
-        } else {
-            for (const prov of PROVIDERS) {
-                const mine = accounts.filter(a => a.provider === prov.id);
-                if (!mine.length)
-                    continue;
-                const group = new Adw.PreferencesGroup({
-                    title: prov.title,
-                    description: 'Toggle visibility in the top bar, menu, alerts, and background polling.',
-                });
-                page.add(group);
+        const statusGroup = new Adw.PreferencesGroup();
+        const loadingRow = new Adw.ActionRow({
+            title: 'Loading accounts…',
+            subtitle: 'Reading local espial configuration',
+            use_markup: false,
+        });
+        statusGroup.add(loadingRow);
+        page.add(statusGroup);
 
-                for (const acc of mine) {
-                    const row = new Adw.ExpanderRow({
-                        title: acc.label,
-                        subtitle: accountSubtitle(acc),
-                    });
-
-                    const toggle = new Gtk.Switch({
-                        active: !acc.hidden,
-                        valign: Gtk.Align.CENTER,
-                    });
-                    toggle.connect('notify::active', async () => {
-                        const show = toggle.active;
-                        toggle.sensitive = false;
-                        try {
-                            await runAsync(bin, [show ? 'show' : 'hide', acc.id], cancellable);
-                            acc.hidden = !show;
-                            row.subtitle = accountSubtitle(acc);
-                            toast(show ? `Shown ${acc.label}` : `Hidden ${acc.label}`);
-                            if (show) {
-                                runAsync(bin, ['--live', '--only', acc.id, '--json', '--all'], cancellable)
-                                    .catch(() => {});
-                            }
-                        } catch (e) {
-                            toggle.active = !show;
-                            toast(`Failed: ${e.message}`);
-                        } finally {
-                            toggle.sensitive = true;
-                        }
-                    });
-                    row.add_suffix(toggle);
-
-                    const renameRow = new Adw.EntryRow({
-                        title: 'Display name',
-                        text: acc.label,
-                        show_apply_button: true,
-                    });
-                    renameRow.connect('apply', async () => {
-                        const next = renameRow.text.trim();
-                        if (!next || next === acc.label)
-                            return;
-                        try {
-                            await runAsync(bin, ['rename', acc.id, next], cancellable);
-                            acc.label = next;
-                            row.title = next;
-                            toast(`Renamed to ${next}`);
-                        } catch (e) {
-                            toast(`Rename failed: ${e.message}`);
-                        }
-                    });
-                    row.add_row(renameRow);
-
-                    const removeRow = new Adw.ActionRow({
-                        title: 'Remove account',
-                        subtitle: acc.shared
-                            ? 'Hides from list; app login stays untouched'
-                            : 'Removes account configuration from espial',
-                    });
-                    const removeBtn = new Gtk.Button({
-                        label: 'Remove',
-                        valign: Gtk.Align.CENTER,
-                    });
-                    removeBtn.add_css_class('destructive-action');
-                    removeBtn.connect('clicked', () => {
-                        const dlg = new Adw.MessageDialog({
-                            transient_for: window,
-                            modal: true,
-                            heading: `Remove "${acc.label}"?`,
-                            body: 'This removes the account from espial. You can hide it with the switch instead if you only want it out of the way temporarily.',
-                        });
-                        dlg.add_response('cancel', 'Cancel');
-                        dlg.add_response('remove', 'Remove');
-                        dlg.set_response_appearance('remove', Adw.ResponseAppearance.DESTRUCTIVE);
-                        dlg.set_default_response('cancel');
-                        dlg.connect('response', async (_d, resp) => {
-                            if (resp !== 'remove')
-                                return;
-                            try {
-                                await runAsync(bin, ['remove', acc.id], cancellable);
-                                group.remove(row);
-                                toast(`Removed ${acc.label}`);
-                            } catch (e) {
-                                toast(`Remove failed: ${e.message}`);
-                            }
-                        });
-                        dlg.present();
-                    });
-                    removeRow.add_suffix(removeBtn);
-                    row.add_row(removeRow);
-
-                    group.add(row);
+        const renderedGroups = [];
+        const resetDynamicGroups = () => {
+            for (const g of renderedGroups.splice(0)) {
+                try {
+                    page.remove(g);
+                } catch {
+                    // ignore if already removed
                 }
             }
-        }
+        };
 
-        const agGroup = new Adw.PreferencesGroup({title: 'Antigravity Pools'});
-        page.add(agGroup);
-        const pools = data.config?.antigravity_pools ?? ['Gemini'];
-        const showBothPools = pools.length === 0 || pools.some(p => p.toLowerCase().includes('claude'));
-        const poolsRow = new Adw.SwitchRow({
-            title: 'Show Claude/GPT pool',
-            subtitle: 'Display Antigravity’s 3rd-party model pool alongside Gemini',
-            active: showBothPools,
-        });
-        poolsRow.connect('notify::active', async () => {
-            const spec = poolsRow.active ? 'both' : 'gemini';
+        const loadAndRender = async () => {
+            resetDynamicGroups();
+            loadingRow.title = 'Loading accounts…';
+            loadingRow.subtitle = 'Reading local espial configuration';
+            if (!statusGroup.get_parent())
+                page.add(statusGroup);
+
+            let data;
             try {
-                await runAsync(bin, ['config', 'set-pools', spec], cancellable);
-                toast(poolsRow.active ? 'Showing Gemini & Claude/GPT pools' : 'Showing Gemini pool only');
+                const out = await runAsync(bin, ['--json', '--cached', '--all'], cancellable, procs);
+                data = JSON.parse(out);
             } catch (e) {
-                toast(`Failed: ${e.message}`);
-            }
-        });
-        agGroup.add(poolsRow);
+                if (isCancelled(e))
+                    return;
+                loadingRow.title = 'Could not load espial accounts';
+                loadingRow.subtitle = `${e.message}. Ensure the espial CLI is installed and on PATH.`;
+                const errGroup = new Adw.PreferencesGroup({title: 'Setup Help'});
+                const retryRow = new Adw.ActionRow({
+                    title: 'Retry loading espial',
+                    subtitle: `Looked for binary at ${bin}`,
+                    use_markup: false,
+                });
+                const retryBtn = new Gtk.Button({
+                    label: 'Retry',
+                    valign: Gtk.Align.CENTER,
+                });
+                retryBtn.connect('clicked', () => {
+                    loadAndRender();
+                });
+                retryRow.add_suffix(retryBtn);
+                errGroup.add(retryRow);
 
-        const pollGroup = new Adw.PreferencesGroup({title: 'Background Polling'});
-        page.add(pollGroup);
-        const curInterval = data.config?.interval_secs ?? 300;
-        let idx = INTERVALS.findIndex(x => x.secs === curInterval);
-        if (idx < 0)
-            idx = 1;
-        const intervalRow = new Adw.ComboRow({
-            title: 'Check interval',
-            subtitle: 'Active accounts are still checked more frequently',
-            model: Gtk.StringList.new(INTERVALS.map(x => x.label)),
-            selected: idx,
-        });
-        intervalRow.connect('notify::selected', async () => {
-            const picked = INTERVALS[intervalRow.selected];
-            if (!picked)
+                const guideRow = new Adw.ActionRow({
+                    title: 'Installation guide',
+                    subtitle: 'Build and install the espial CLI & systemd service',
+                    use_markup: false,
+                    activatable: true,
+                });
+                const openBtn = new Gtk.Button({
+                    label: 'Open Guide',
+                    valign: Gtk.Align.CENTER,
+                });
+                const openGuide = () => {
+                    try {
+                        Gtk.show_uri(window, REPO_INSTALL_URL, Gdk.CURRENT_TIME);
+                    } catch {
+                        toast(`See ${REPO_INSTALL_URL}`);
+                    }
+                };
+                openBtn.connect('clicked', openGuide);
+                guideRow.connect('activated', openGuide);
+                guideRow.add_suffix(openBtn);
+                errGroup.add(guideRow);
+                page.add(errGroup);
+                renderedGroups.push(errGroup);
                 return;
-            try {
-                await runAsync(bin, ['config', 'set-interval', String(picked.secs)], cancellable);
-                toast(`Polling interval set to ${picked.label}`);
-            } catch (e) {
-                toast(`Failed: ${e.message}`);
             }
-        });
-        pollGroup.add(intervalRow);
+
+            if (statusGroup.get_parent())
+                page.remove(statusGroup);
+            const accounts = data.accounts ?? [];
+
+            if (!accounts.length) {
+                const emptyGroup = new Adw.PreferencesGroup({title: 'Configured Accounts'});
+                emptyGroup.add(new Adw.ActionRow({
+                    title: 'No accounts yet',
+                    subtitle: 'Run espial add in a terminal to add your first account.',
+                    use_markup: false,
+                }));
+                page.add(emptyGroup);
+                renderedGroups.push(emptyGroup);
+            } else {
+                for (const prov of PROVIDERS) {
+                    const mine = accounts.filter(a => a.provider === prov.id);
+                    if (!mine.length)
+                        continue;
+                    const group = new Adw.PreferencesGroup({
+                        title: prov.title,
+                        description: 'Toggle visibility in the top bar, menu, alerts, and background polling.',
+                    });
+                    page.add(group);
+                    renderedGroups.push(group);
+                    let remaining = mine.length;
+
+                    for (const acc of mine) {
+                        const row = new Adw.ExpanderRow({
+                            title: acc.label,
+                            subtitle: accountSubtitle(acc),
+                            use_markup: false,
+                        });
+
+                        const toggle = new Gtk.Switch({
+                            active: !acc.hidden,
+                            valign: Gtk.Align.CENTER,
+                        });
+                        let toggleReverting = false;
+                        toggle.connect('notify::active', async () => {
+                            if (toggleReverting)
+                                return;
+                            const show = toggle.active;
+                            toggle.sensitive = false;
+                            try {
+                                await runAsync(bin, [show ? 'show' : 'hide', '--', acc.id], cancellable, procs);
+                                acc.hidden = !show;
+                                row.subtitle = accountSubtitle(acc);
+                                toast(show ? `Shown ${acc.label}` : `Hidden ${acc.label}`);
+                                if (show) {
+                                    runAsync(bin, ['--live', '--only', acc.id, '--json', '--all'], cancellable, procs)
+                                        .catch(() => {});
+                                }
+                            } catch (e) {
+                                if (isCancelled(e))
+                                    return;
+                                toggleReverting = true;
+                                try {
+                                    toggle.active = !show;
+                                } finally {
+                                    toggleReverting = false;
+                                }
+                                toast(`Failed: ${e.message}`);
+                            } finally {
+                                if (!cancellable.is_cancelled())
+                                    toggle.sensitive = true;
+                            }
+                        });
+                        row.add_suffix(toggle);
+
+                        const renameRow = new Adw.EntryRow({
+                            title: 'Display name',
+                            text: acc.label,
+                            show_apply_button: true,
+                            use_markup: false,
+                        });
+                        renameRow.connect('apply', async () => {
+                            const next = renameRow.text.trim();
+                            if (!next || next === acc.label)
+                                return;
+                            renameRow.sensitive = false;
+                            try {
+                                await runAsync(bin, ['rename', '--', acc.id, next], cancellable, procs);
+                                acc.label = next;
+                                row.title = next;
+                                toast(`Renamed to ${next}`);
+                            } catch (e) {
+                                if (!isCancelled(e))
+                                    toast(`Rename failed: ${e.message}`);
+                            } finally {
+                                if (!cancellable.is_cancelled())
+                                    renameRow.sensitive = true;
+                            }
+                        });
+                        row.add_row(renameRow);
+
+                        const removeRow = new Adw.ActionRow({
+                            title: 'Remove account',
+                            subtitle: acc.shared
+                                ? 'Hides from list; app login stays untouched'
+                                : 'Removes account configuration from espial',
+                            use_markup: false,
+                        });
+                        const removeBtn = new Gtk.Button({
+                            label: 'Remove',
+                            valign: Gtk.Align.CENTER,
+                        });
+                        removeBtn.add_css_class('destructive-action');
+                        removeBtn.connect('clicked', () => {
+                            const body = 'This removes the account from espial. You can hide it with the switch instead if you only want it out of the way temporarily.';
+                            const onResponse = async (_d, resp) => {
+                                if (resp !== 'remove')
+                                    return;
+                                removeBtn.sensitive = false;
+                                try {
+                                    await runAsync(bin, ['remove', '--', acc.id], cancellable, procs);
+                                    group.remove(row);
+                                    remaining--;
+                                    if (remaining <= 0)
+                                        page.remove(group);
+                                    toast(`Removed ${acc.label}`);
+                                } catch (e) {
+                                    if (!isCancelled(e))
+                                        toast(`Remove failed: ${e.message}`);
+                                } finally {
+                                    if (!cancellable.is_cancelled())
+                                        removeBtn.sensitive = true;
+                                }
+                            };
+
+                            if (typeof Adw.AlertDialog === 'function') {
+                                const dlg = new Adw.AlertDialog({
+                                    heading: `Remove "${acc.label}"?`,
+                                    heading_use_markup: false,
+                                    body,
+                                    body_use_markup: false,
+                                });
+                                dlg.add_response('cancel', 'Cancel');
+                                dlg.add_response('remove', 'Remove');
+                                dlg.set_response_appearance('remove', Adw.ResponseAppearance.DESTRUCTIVE);
+                                dlg.set_default_response('cancel');
+                                dlg.set_close_response('cancel');
+                                dlg.connect('response', onResponse);
+                                dlg.present(window);
+                            } else {
+                                const dlg = new Adw.MessageDialog({
+                                    transient_for: window,
+                                    modal: true,
+                                    heading: `Remove "${acc.label}"?`,
+                                    heading_use_markup: false,
+                                    body,
+                                    body_use_markup: false,
+                                });
+                                dlg.add_response('cancel', 'Cancel');
+                                dlg.add_response('remove', 'Remove');
+                                dlg.set_response_appearance('remove', Adw.ResponseAppearance.DESTRUCTIVE);
+                                dlg.set_default_response('cancel');
+                                dlg.connect('response', onResponse);
+                                dlg.present();
+                            }
+                        });
+                        removeRow.add_suffix(removeBtn);
+                        row.add_row(removeRow);
+
+                        group.add(row);
+                    }
+                }
+            }
+
+            const agGroup = new Adw.PreferencesGroup({title: 'Antigravity Pools'});
+            page.add(agGroup);
+            renderedGroups.push(agGroup);
+            const pools = data.config?.antigravity_pools ?? ['Gemini'];
+            const showBothPools = pools.length === 0 || pools.some(p => p.toLowerCase().includes('claude'));
+            const poolsRow = new Adw.SwitchRow({
+                title: 'Show Claude/GPT pool',
+                subtitle: 'Display Antigravity’s 3rd-party model pool alongside Gemini',
+                active: showBothPools,
+                use_markup: false,
+            });
+            let poolsReverting = false;
+            poolsRow.connect('notify::active', async () => {
+                if (poolsReverting)
+                    return;
+                const active = poolsRow.active;
+                const spec = active ? 'both' : 'gemini';
+                poolsRow.sensitive = false;
+                try {
+                    await runAsync(bin, ['config', 'set-pools', spec], cancellable, procs);
+                    toast(active ? 'Showing Gemini & Claude/GPT pools' : 'Showing Gemini pool only');
+                } catch (e) {
+                    if (isCancelled(e))
+                        return;
+                    poolsReverting = true;
+                    try {
+                        poolsRow.active = !active;
+                    } finally {
+                        poolsReverting = false;
+                    }
+                    toast(`Failed: ${e.message}`);
+                } finally {
+                    if (!cancellable.is_cancelled())
+                        poolsRow.sensitive = true;
+                }
+            });
+            agGroup.add(poolsRow);
+
+            const pollGroup = new Adw.PreferencesGroup({title: 'Background Polling & Daemon'});
+            page.add(pollGroup);
+            renderedGroups.push(pollGroup);
+            const curInterval = data.config?.interval_secs ?? 300;
+            let idx = INTERVALS.findIndex(x => x.secs === curInterval);
+            if (idx < 0)
+                idx = 1;
+            let curIdx = idx;
+            let intervalReverting = false;
+            const intervalRow = new Adw.ComboRow({
+                title: 'Check interval',
+                subtitle: 'Active accounts are still checked more frequently',
+                model: Gtk.StringList.new(INTERVALS.map(x => x.label)),
+                selected: curIdx,
+                use_markup: false,
+            });
+            intervalRow.connect('notify::selected', async () => {
+                if (intervalReverting)
+                    return;
+                const nextIdx = intervalRow.selected;
+                const picked = INTERVALS[nextIdx];
+                if (!picked)
+                    return;
+                intervalRow.sensitive = false;
+                try {
+                    await runAsync(bin, ['config', 'set-interval', String(picked.secs)], cancellable, procs);
+                    curIdx = nextIdx;
+                    toast(`Polling interval set to ${picked.label}`);
+                } catch (e) {
+                    if (isCancelled(e))
+                        return;
+                    intervalReverting = true;
+                    try {
+                        intervalRow.selected = curIdx;
+                    } finally {
+                        intervalReverting = false;
+                    }
+                    toast(`Failed: ${e.message}`);
+                } finally {
+                    if (!cancellable.is_cancelled())
+                        intervalRow.sensitive = true;
+                }
+            });
+            pollGroup.add(intervalRow);
+
+            const daemonRow = new Adw.ActionRow({
+                title: 'Background service (espial.service)',
+                subtitle: 'Checking systemd user unit…',
+                use_markup: false,
+            });
+            const restartBtn = new Gtk.Button({
+                label: 'Restart',
+                valign: Gtk.Align.CENTER,
+                sensitive: false,
+            });
+            const refreshDaemonState = async () => {
+                try {
+                    const state = await querySystemdState(cancellable, procs);
+                    daemonRow.subtitle = `Status: ${state}`;
+                    restartBtn.label = state === 'active' ? 'Restart' : 'Start';
+                    restartBtn.sensitive = true;
+                } catch (e) {
+                    if (isCancelled(e))
+                        return;
+                    daemonRow.subtitle = `Unavailable (${e.message})`;
+                    restartBtn.sensitive = false;
+                }
+            };
+            restartBtn.connect('clicked', async () => {
+                restartBtn.sensitive = false;
+                try {
+                    await runAsync('systemctl', ['--user', 'restart', 'espial.service'], cancellable, procs);
+                    toast('Restarted espial.service');
+                } catch (e) {
+                    if (!isCancelled(e))
+                        toast(`Daemon restart failed: ${e.message}`);
+                } finally {
+                    if (!cancellable.is_cancelled())
+                        await refreshDaemonState();
+                }
+            });
+            daemonRow.add_suffix(restartBtn);
+            pollGroup.add(daemonRow);
+            refreshDaemonState();
+
+            const mcpGroup = new Adw.PreferencesGroup({
+                title: 'AI Agents (MCP)',
+                description: 'Read-only quota context for Codex CLI, Claude Code, Cursor, VS Code, Zed, and Antigravity.',
+            });
+            page.add(mcpGroup);
+            renderedGroups.push(mcpGroup);
+
+            const mcpRow = new Adw.ActionRow({
+                title: 'MCP Server Configuration',
+                subtitle: 'Loading espial mcp --print-config…',
+                use_markup: false,
+            });
+            const copyBtn = new Gtk.Button({
+                label: 'Copy JSON',
+                valign: Gtk.Align.CENTER,
+                sensitive: false,
+            });
+            let mcpConfigJson = '';
+            copyBtn.connect('clicked', () => {
+                if (!mcpConfigJson)
+                    return;
+                try {
+                    const clip = Gdk.Display.get_default()?.get_clipboard();
+                    if (clip) {
+                        clip.set(mcpConfigJson);
+                        toast('Copied MCP JSON config to clipboard');
+                    } else {
+                        toast('Clipboard unavailable');
+                    }
+                } catch (e) {
+                    toast(`Copy failed: ${e.message}`);
+                }
+            });
+            mcpRow.add_suffix(copyBtn);
+            mcpGroup.add(mcpRow);
+
+            runAsync(bin, ['mcp', '--print-config'], cancellable, procs)
+                .then(out => {
+                    JSON.parse(out);
+                    mcpConfigJson = out.trim();
+                    mcpRow.subtitle = `Command: ${bin} mcp (read-only stdio)`;
+                    copyBtn.sensitive = true;
+                })
+                .catch(e => {
+                    if (!isCancelled(e))
+                        mcpRow.subtitle = `Unavailable (${e.message})`;
+                });
+        };
+
+        await loadAndRender();
     }
 }
