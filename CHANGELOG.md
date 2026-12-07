@@ -2,7 +2,7 @@
 
 All notable changes to **Espial** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-07
 
 ### Added
 - **`espial doctor [--json]`**: Local diagnostic check suite covering `config.json` / `state.json` permissions, provider CLI availability, systemd user daemon state, and GNOME Shell extension installation.

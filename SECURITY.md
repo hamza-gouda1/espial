@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.2.x` / `main` | Yes |
-| `< 0.2.0` | No |
+| `0.3.x` / `main` | Yes |
+| `< 0.3.0` | No |
 
 ## Threat model & credential isolation
 
@@ -19,7 +19,7 @@ Official release archives include `SHA256SUMS` and SLSA build provenance attesta
 
 ```bash
 sha256sum -c SHA256SUMS
-gh attestation verify espial-0.2.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
+gh attestation verify espial-0.3.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
 ```
 
 ## Reporting a vulnerability

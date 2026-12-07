@@ -111,20 +111,20 @@ Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecr
 
 ### Option 1: Verified release archives
 
-Download the latest release assets (`espial-0.2.0-x86_64-linux-gnu.tar.gz` or `espial-0.2.0.tar.gz`, optional `espial@hamza-gouda-0.2.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
+Download the latest release assets (`espial-0.3.0-x86_64-linux-gnu.tar.gz` or `espial-0.3.0.tar.gz`, optional `espial@hamza-gouda-0.3.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
 
 ```bash
 sha256sum -c SHA256SUMS
 # Optional SLSA build provenance check via GitHub CLI:
-gh attestation verify espial-0.2.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
+gh attestation verify espial-0.3.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
 ```
 
 Then either unpack the source tarball and run `./install.sh`, or install the prebuilt binary + extension bundle:
 
 ```bash
-tar -xzf espial-0.2.0-x86_64-linux-gnu.tar.gz
-install -Dm755 espial-0.2.0-x86_64-linux-gnu/espial ~/.local/bin/espial
-gnome-extensions install --force espial@hamza-gouda-0.2.0.shell-extension.zip
+tar -xzf espial-0.3.0-x86_64-linux-gnu.tar.gz
+install -Dm755 espial-0.3.0-x86_64-linux-gnu/espial ~/.local/bin/espial
+gnome-extensions install --force espial@hamza-gouda-0.3.0.shell-extension.zip
 gnome-extensions enable espial@hamza-gouda
 ~/.local/bin/espial service --install
 systemctl --user daemon-reload && systemctl --user enable --now espial.service && systemctl --user restart espial.service

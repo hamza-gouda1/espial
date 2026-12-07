@@ -22,7 +22,7 @@ body:
     attributes:
       label: Environment
       description: "`espial --version`, distro, GNOME Shell version, session type (`echo $XDG_SESSION_TYPE`), install method"
-      placeholder: "espial 0.2.0, Ubuntu 24.04, GNOME Shell 46.0, wayland, ./install.sh"
+      placeholder: "espial 0.3.0, Ubuntu 24.04, GNOME Shell 46.0, wayland, ./install.sh"
     validations:
       required: true
   - type: textarea

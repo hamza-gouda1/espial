@@ -21,7 +21,7 @@ body:
     attributes:
       label: CLI / app versions
       description: "`espial --version` plus `codex --version`, `claude --version`, or Antigravity version"
-      placeholder: "espial 0.2.0, codex 0.x.y"
+      placeholder: "espial 0.3.0, codex 0.x.y"
     validations:
       required: true
   - type: textarea
