@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Check every account in parallel and record the results.
 
 use crate::config::{Account, Config, Provider};
@@ -6,13 +8,27 @@ use crate::state::Window;
 use crate::state::{AccountState, ErrKind, FetchError, Snapshot, State};
 use crate::{antigravity, claude, codex, util, zai};
 use serde_json::json;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{OpenOptions, Permissions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
-const BACKOFF_SECS: i64 = 15 * 60;
+const RATE_BACKOFF_SECS: i64 = 15 * 60;
+const AUTH_BACKOFF_SECS: i64 = 15 * 60;
+const OTHER_BACKOFF_SECS: i64 = 5 * 60;
 /// An account whose numbers changed this recently counts as in use.
 const BUSY_FOR_SECS: i64 = 15 * 60;
+const HISTORY_COMPACT_TRIGGER_BYTES: u64 = 8 * 1024 * 1024;
+const HISTORY_COMPACT_KEEP_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollOptions<'a> {
+    pub force: bool,
+    pub only: Option<&'a str>,
+    pub non_blocking_lock: bool,
+    pub quiet_lock_wait: bool,
+    pub allow_config_mutation: bool,
+}
 
 /// How long to wait before checking an account again: the normal interval, or sooner while
 /// its numbers are moving (local sources more often than web APIs).
@@ -84,7 +100,7 @@ fn due_accounts<'a>(
             let wait = interval(a, s, cfg.interval_secs as i64, now);
             let due = s
                 .and_then(|s| s.last_attempt_at)
-                .is_none_or(|t| now - t >= wait - 5);
+                .is_none_or(|t| now < t || now - t >= wait - 5);
             !backed_off && due
         })
         .collect()
@@ -93,22 +109,53 @@ fn due_accounts<'a>(
 /// Poll accounts and save the state. `force` ignores back-off; `only` limits it to one account.
 /// Holds a lock for the whole poll, so the daemon and a manual check never overlap.
 pub fn poll(cfg: &Config, force: bool, only: Option<&str>) -> Result<State, String> {
+    poll_with_options(
+        cfg,
+        PollOptions {
+            force,
+            only,
+            non_blocking_lock: false,
+            quiet_lock_wait: false,
+            allow_config_mutation: true,
+        },
+    )
+}
+
+pub fn poll_with_options(cfg: &Config, opts: PollOptions<'_>) -> Result<State, String> {
     let dir = util::data_dir();
     util::mkdir_private(&dir).map_err(|e| format!("{}: {e}", util::tilde(&dir)))?;
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
         .open(dir.join("state.lock"))
         .map_err(|e| e.to_string())?;
     if lock.try_lock().is_err() {
-        eprintln!("espial: another check is running, waiting for it…");
+        if opts.non_blocking_lock {
+            return Err("another quota check is in progress".into());
+        }
+        if !opts.quiet_lock_wait {
+            eprintln!("espial: another check is running, waiting for it…");
+        }
         lock.lock().map_err(|e| e.to_string())?;
     }
 
-    let mut st = State::load();
+    let mut st = match State::try_load() {
+        Ok(Some(s)) => s,
+        Ok(None) => State::default(),
+        Err(e) => {
+            let state_path = State::path();
+            let corrupt_path = dir.join("state.json.corrupt");
+            if let Ok(raw) = std::fs::read(&state_path) {
+                let _ = util::write_private(&corrupt_path, &raw);
+            }
+            eprintln!("espial: {e}; backed up corrupt state and starting fresh");
+            State::default()
+        }
+    };
     let now = util::now();
-    let due = due_accounts(cfg, &st, force, only, now);
+    let due = due_accounts(cfg, &st, opts.force, opts.only, now);
     if due.is_empty() {
         return Ok(st); // nothing due: no work, no write
     }
@@ -161,10 +208,17 @@ pub fn poll(cfg: &Config, force: bool, only: Option<&str>) -> Result<State, Stri
             Err(err) if err.kind == ErrKind::Offline => {
                 e.offline = Some(err.msg);
                 e.error = None;
+                e.backoff_until = None;
             }
             Err(err) => {
                 e.offline = None;
-                e.backoff_until = (err.kind == ErrKind::RateLimited).then_some(now + BACKOFF_SECS);
+                let backoff = match err.kind {
+                    ErrKind::RateLimited => RATE_BACKOFF_SECS,
+                    ErrKind::Auth => AUTH_BACKOFF_SECS,
+                    ErrKind::Other => OTHER_BACKOFF_SECS,
+                    ErrKind::Offline => 0,
+                };
+                e.backoff_until = (backoff > 0).then_some(now + backoff);
                 e.error = Some(match err.kind {
                     ErrKind::Auth => format!("{}: run `espial login {id}`", err.msg),
                     _ => err.msg,
@@ -175,20 +229,30 @@ pub fn poll(cfg: &Config, force: bool, only: Option<&str>) -> Result<State, Stri
     st.accounts.retain(|id, _| cfg.find(id).is_some());
 
     // An Antigravity account the app hasn't shown before: remember it from now on.
-    if let Some(Ok(snap)) = &app {
-        let known = |email: &str| {
-            cfg.accounts
-                .iter()
-                .any(|a| a.email.as_deref() == Some(email))
-        };
-        if let Some(email) = snap.account_key.as_deref().filter(|e| !known(e)) {
-            let mut fresh = Config::load()?;
-            if let Some(id) = fresh.remember_antigravity(email) {
-                fresh.save()?;
-                let e = st.accounts.entry(id).or_default();
-                e.last_ok = Some(snap.clone());
-                e.last_ok_at = Some(now);
-                e.last_attempt_at = Some(now);
+    if opts.allow_config_mutation {
+        if let Some(Ok(snap)) = &app {
+            let known = |email: &str| {
+                cfg.accounts
+                    .iter()
+                    .any(|a| a.email.as_deref() == Some(email))
+            };
+            if let Some(email) = snap.account_key.as_deref().filter(|e| !known(e)) {
+                let remembered = Config::with_lock(|| {
+                    let mut fresh = Config::load_readonly()?;
+                    let id = fresh.remember_antigravity(email);
+                    if id.is_some() {
+                        fresh.save()?;
+                    }
+                    Ok(id)
+                })?;
+                if let Some(id) = remembered {
+                    let mut new_snap = snap.clone();
+                    fill_window_lengths(&mut new_snap);
+                    let e = st.accounts.entry(id).or_default();
+                    e.last_ok = Some(new_snap);
+                    e.last_ok_at = Some(now);
+                    e.last_attempt_at = Some(now);
+                }
             }
         }
     }
@@ -239,14 +303,52 @@ fn append_history(id: &str, ts: i64, snap: &Snapshot) {
         .collect();
     let line =
         json!({"ts": ts, "id": id, "plan": snap.plan, "blocked": snap.blocked, "windows": windows});
+    let path = util::data_dir().join("history.jsonl");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(util::data_dir().join("history.jsonl"))
+        .open(&path)
     {
+        let _ = std::fs::set_permissions(&path, Permissions::from_mode(0o600));
         let _ = writeln!(f, "{line}");
+        drop(f);
+        compact_jsonl(
+            &path,
+            HISTORY_COMPACT_TRIGGER_BYTES,
+            HISTORY_COMPACT_KEEP_BYTES,
+        );
     }
+}
+
+fn compact_jsonl(path: &Path, trigger_bytes: u64, keep_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let len = meta.len();
+    if len <= trigger_bytes {
+        return;
+    }
+    let Ok(mut f) = OpenOptions::new().read(true).open(path) else {
+        return;
+    };
+    let start = len.saturating_sub(keep_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = Vec::new();
+    if f.take(keep_bytes).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let trimmed = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return,
+        }
+    } else {
+        &buf
+    };
+    let _ = util::write_private(path, trimmed);
 }
 
 #[cfg(test)]
@@ -358,5 +460,49 @@ mod tests {
             targeted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["zai-main"]
         );
+    }
+
+    #[test]
+    fn due_accounts_respects_backoff_and_backward_clock_jump() {
+        let mut cfg = Config::default();
+        let mut acc = ag(None);
+        acc.id = "claude-main".into();
+        acc.provider = Provider::Claude;
+        cfg.accounts.push(acc);
+
+        let mut st = State::default();
+        st.accounts.insert(
+            "claude-main".into(),
+            AccountState {
+                last_attempt_at: Some(10_000),
+                backoff_until: Some(10_900),
+                ..Default::default()
+            },
+        );
+        // Within backoff window -> skipped unless forced.
+        assert!(due_accounts(&cfg, &st, false, None, 10_500).is_empty());
+        assert_eq!(due_accounts(&cfg, &st, true, None, 10_500).len(), 1);
+
+        // Backward clock jump with no active backoff -> still due rather than stalling.
+        st.accounts.get_mut("claude-main").unwrap().backoff_until = None;
+        assert_eq!(due_accounts(&cfg, &st, false, None, 9_000).len(), 1);
+    }
+
+    #[test]
+    fn compact_jsonl_retains_complete_recent_lines() {
+        let dir = std::env::temp_dir().join(format!("espial-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let lines: String = (0..40).map(|i| format!("{{\"seq\":{i}}}\n")).collect();
+        std::fs::write(&path, &lines).unwrap();
+        compact_jsonl(&path, 120, 80);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.len() <= 80);
+        assert!(after
+            .lines()
+            .all(|l| l.starts_with("{\"seq\":") && l.ends_with('}')));
+        assert!(after.contains("{\"seq\":39}"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

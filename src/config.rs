@@ -1,7 +1,11 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The account list: `~/.config/espial/config.json`.
 
 use crate::util;
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,53 +181,91 @@ impl Config {
         util::config_dir().join("config.json")
     }
 
-    pub fn load() -> Result<Config, String> {
+    /// Read `config.json` without creating or mutating any files on disk.
+    pub fn load_readonly() -> Result<Config, String> {
         let p = Self::path();
-        let mut cfg: Config = match std::fs::read(&p) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", util::tilde(&p)))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(e) => return Err(format!("{}: {e}", util::tilde(&p))),
-        };
-        if !cfg.codex_app_offered {
-            // First run: the Codex app's current login can be shown with zero setup.
-            cfg.codex_app_offered = true;
-            if util::home().join(".codex/auth.json").exists() && cfg.find("codex-app").is_none() {
-                cfg.accounts.insert(
-                    0,
-                    Account {
-                        id: "codex-app".into(),
-                        provider: Provider::Codex,
-                        label: "Codex (app login)".into(),
-                        home: Some("~/.codex".into()),
+        match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", util::tilde(&p))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("{}: {e}", util::tilde(&p))),
+        }
+    }
+
+    /// Run a read-modify-write config transaction under `~/.config/espial/config.lock`.
+    pub fn with_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let dir = util::config_dir();
+        util::mkdir_private(&dir).map_err(|e| format!("{}: {e}", util::tilde(&dir)))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("config.lock"))
+            .map_err(|e| format!("opening config lock: {e}"))?;
+        lock.lock().map_err(|e| format!("locking config: {e}"))?;
+        f()
+    }
+
+    pub fn load() -> Result<Config, String> {
+        let cfg = Self::load_readonly()?;
+        let needs_offer_or_migration = !cfg.codex_app_offered
+            || !cfg.antigravity_app_offered
+            || cfg
+                .accounts
+                .iter()
+                .any(|a| a.provider == Provider::Antigravity && !a.shared);
+        if !needs_offer_or_migration {
+            return Ok(cfg);
+        }
+        Self::with_lock(|| {
+            let mut cfg = Self::load_readonly()?;
+            let mut changed = false;
+            if !cfg.codex_app_offered {
+                // First run: the Codex app's current login can be shown with zero setup.
+                cfg.codex_app_offered = true;
+                changed = true;
+                if util::home().join(".codex/auth.json").exists() && cfg.find("codex-app").is_none()
+                {
+                    cfg.accounts.insert(
+                        0,
+                        Account {
+                            id: "codex-app".into(),
+                            provider: Provider::Codex,
+                            label: "Codex (app login)".into(),
+                            home: Some("~/.codex".into()),
+                            shared: true,
+                            email: None,
+                            hidden: false,
+                        },
+                    );
+                }
+            }
+            if !cfg.antigravity_app_offered {
+                cfg.antigravity_app_offered = true;
+                changed = true;
+                if util::home().join(".gemini/antigravity/daemon").is_dir()
+                    && cfg.find("antigravity-app").is_none()
+                {
+                    cfg.accounts.push(Account {
+                        id: "antigravity-app".into(),
+                        provider: Provider::Antigravity,
+                        label: "Antigravity (app login)".into(),
+                        home: None,
                         shared: true,
                         email: None,
                         hidden: false,
-                    },
-                );
+                    });
+                }
             }
-            let _ = cfg.save();
-        }
-        if !cfg.antigravity_app_offered {
-            cfg.antigravity_app_offered = true;
-            if util::home().join(".gemini/antigravity/daemon").is_dir()
-                && cfg.find("antigravity-app").is_none()
-            {
-                cfg.accounts.push(Account {
-                    id: "antigravity-app".into(),
-                    provider: Provider::Antigravity,
-                    label: "Antigravity (app login)".into(),
-                    home: None,
-                    shared: true,
-                    email: None,
-                    hidden: false,
-                });
+            if cfg.migrate_antigravity_sign_ins() {
+                changed = true;
             }
-            let _ = cfg.save();
-        }
-        if cfg.migrate_antigravity_sign_ins() {
-            let _ = cfg.save();
-        }
-        Ok(cfg)
+            if changed {
+                let _ = cfg.save();
+            }
+            Ok(cfg)
+        })
+        .or(Ok(cfg))
     }
 
     /// Antigravity accounts added with their own Google sign-in (Google now refuses that) become
@@ -242,6 +284,7 @@ impl Config {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .and_then(|v| v["email"].as_str().map(str::to_lowercase));
             a.shared = true;
+            a.home = None;
             a.email = email.or_else(|| Some(format!("unknown:{}", a.id)));
             changed = true;
         }

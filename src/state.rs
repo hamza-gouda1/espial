@@ -1,9 +1,11 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Latest quota per account (`~/.local/share/espial/state.json`) and fetch errors.
 
 use crate::util;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One quota window, e.g. the rolling 5 hours or the week.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -25,6 +27,9 @@ pub struct Window {
 
 impl Window {
     pub fn left(&self) -> f64 {
+        if !self.used_pct.is_finite() {
+            return 0.0;
+        }
         (100.0 - self.used_pct).clamp(0.0, 100.0)
     }
 
@@ -148,11 +153,22 @@ impl State {
         util::data_dir().join("state.json")
     }
 
+    pub fn try_load() -> Result<Option<State>, String> {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Result<Option<State>, String> {
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(Some)
+                .map_err(|e| format!("{}: {e}", util::tilde(path))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", util::tilde(path))),
+        }
+    }
+
     pub fn load() -> State {
-        std::fs::read(Self::path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Self::try_load().ok().flatten().unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -216,5 +232,63 @@ impl FetchError {
 impl From<std::io::Error> for FetchError {
     fn from(e: std::io::Error) -> Self {
         FetchError::other(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_left_clamps_and_guards_non_finite() {
+        let mk = |u: f64| Window {
+            name: "5h".into(),
+            used_pct: u,
+            ..Default::default()
+        };
+        assert_eq!(mk(25.0).left(), 75.0);
+        assert_eq!(mk(-10.0).left(), 100.0);
+        assert_eq!(mk(125.0).left(), 0.0);
+        assert_eq!(mk(f64::NAN).left(), 0.0);
+        assert_eq!(mk(f64::INFINITY).left(), 0.0);
+    }
+
+    #[test]
+    fn headroom_picks_main_or_roomiest_group() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.headroom(), None);
+        s.windows.push(Window {
+            group: Some("Gemini".into()),
+            name: "5h".into(),
+            used_pct: 60.0,
+            ..Default::default()
+        });
+        s.windows.push(Window {
+            group: Some("Claude/GPT".into()),
+            name: "5h".into(),
+            used_pct: 20.0,
+            ..Default::default()
+        });
+        assert_eq!(s.headroom(), Some(80.0));
+    }
+
+    #[test]
+    fn state_load_from_handles_missing_valid_and_corrupt() {
+        let dir = std::env::temp_dir().join(format!("espial-state-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(State::load_from(&missing).unwrap().is_none());
+
+        let valid = dir.join("valid.json");
+        std::fs::write(&valid, r#"{"accounts":{}}"#).unwrap();
+        assert!(State::load_from(&valid).unwrap().is_some());
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not json").unwrap();
+        assert!(State::load_from(&corrupt).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

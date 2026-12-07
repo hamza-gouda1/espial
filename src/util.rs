@@ -1,10 +1,15 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Small helpers: paths, private file writes, time formatting, lenient JSON numbers.
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -58,29 +63,67 @@ pub fn tilde(p: &Path) -> String {
 }
 
 pub fn mkdir_private(p: &Path) -> io::Result<()> {
-    fs::create_dir_all(p)?;
-    fs::set_permissions(p, Permissions::from_mode(0o700))
+    let mut builder = DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(p)?;
+    fs::set_permissions(p, Permissions::from_mode(0o700))?;
+    // Ensure espial-owned parent directories (e.g. ~/.local/share/espial/accounts) are also 0700.
+    let owned_roots = [config_dir(), data_dir(), data_dir().join("accounts")];
+    for root in &owned_roots {
+        if p.starts_with(root) && root.is_dir() {
+            fs::set_permissions(root, Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// Atomically replace `path` with `data`, readable only by the owner.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let owned_roots = [config_dir(), data_dir()];
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        if owned_roots.iter().any(|r| dir.starts_with(r)) {
+            mkdir_private(dir)?;
+        } else {
+            fs::create_dir_all(dir)?;
+        }
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = OpenOptions::new()
+    let pid = std::process::id();
+    let (tmp, mut f) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut os = path.as_os_str().to_owned();
+        os.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(os);
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&tmp)?;
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {
@@ -94,37 +137,102 @@ pub fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
-/// A JSON number that may arrive as a number or as a numeric string.
+/// A JSON number that may arrive as a number or as a numeric string. Rejects NaN/Inf.
 pub fn num(v: &serde_json::Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| n.is_finite())
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, mo: i64) -> Option<i64> {
+    match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(y) { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 /// Parse an RFC 3339 timestamp such as `2026-11-06T16:39:59.971547+00:00` to Unix seconds.
 pub fn parse_iso8601(s: &str) -> Option<i64> {
     let s = s.trim();
-    let field = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
-    let (h, mi, se) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    let bytes = s.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digits = |a: usize, b: usize| -> Option<i64> {
+        let sub = s.get(a..b)?;
+        sub.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+        sub.parse::<i64>().ok()
+    };
+    let (y, mo, d) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
+    let (h, mi, se) = (digits(11, 13)?, digits(14, 16)?, digits(17, 19)?);
+    let max_d = days_in_month(y, mo)?;
+    if !(1970..=9999).contains(&y)
+        || !(1..=max_d).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&se)
+    {
+        return None;
+    }
     let mut rest = s.get(19..)?;
     if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac
+        let count = frac
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(frac.len());
-        rest = &frac[digits..];
+        if count == 0 {
+            return None;
+        }
+        rest = &frac[count..];
     }
-    let offset = match rest.chars().next() {
-        None | Some('Z') | Some('z') => 0,
-        Some(sign @ ('+' | '-')) => {
-            let oh: i64 = rest.get(1..3)?.parse().ok()?;
-            let om: i64 = rest
-                .get(3..)
-                .map(|r| r.trim_start_matches(':'))
-                .and_then(|r| r.get(0..2))
-                .and_then(|r| r.parse().ok())
-                .unwrap_or(0);
+    let offset = match rest.as_bytes().first().copied() {
+        None => 0,
+        Some(b'Z' | b'z') => {
+            if rest.len() != 1 {
+                return None;
+            }
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            let tz = &rest[1..];
+            let (oh_str, om_str) = if let Some((a, b)) = tz.split_once(':') {
+                (a, Some(b))
+            } else if tz.len() == 4 {
+                (&tz[..2], Some(&tz[2..4]))
+            } else if tz.len() == 2 {
+                (tz, None)
+            } else {
+                return None;
+            };
+            if oh_str.len() != 2 || !oh_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let oh: i64 = oh_str.parse().ok()?;
+            let om: i64 = match om_str {
+                Some(m) => {
+                    if m.len() != 2 || !m.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    m.parse().ok()?
+                }
+                None => 0,
+            };
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
             let off = oh * 3600 + om * 60;
-            if sign == '-' {
+            if sign == b'-' {
                 -off
             } else {
                 off
@@ -132,7 +240,12 @@ pub fn parse_iso8601(s: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset)
+    Some(
+        days_from_civil(y, mo, d)
+            .saturating_mul(86_400)
+            .saturating_add(h * 3600 + mi * 60 + se)
+            .saturating_sub(offset),
+    )
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -165,7 +278,7 @@ pub fn fmt_dur(secs: i64) -> String {
 }
 
 pub fn fmt_ago(ts: i64) -> String {
-    let s = now() - ts;
+    let s = now().saturating_sub(ts);
     if s < 60 {
         "just now".into()
     } else {
@@ -196,6 +309,30 @@ pub fn http() -> ureq::Agent {
     config.into()
 }
 
+/// Shared HTTP client with redirects disabled (used for local RPC endpoints carrying CSRF tokens).
+pub fn http_no_redirects() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build();
+    config.into()
+}
+
+/// Read an HTTP response body as JSON, bounded to `max_bytes`.
+pub fn read_json_bounded(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    max_bytes: u64,
+) -> Result<serde_json::Value, String> {
+    let mut reader = resp.body_mut().as_reader().take(max_bytes + 1);
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("response exceeds {max_bytes} byte limit"));
+    }
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
 pub const USER_AGENT: &str = concat!("espial/", env!("CARGO_PKG_VERSION"));
 
 #[cfg(test)]
@@ -214,6 +351,41 @@ mod tests {
             Some(1_793_983_199)
         );
         assert_eq!(parse_iso8601("garbage"), None);
+        assert_eq!(parse_iso8601("2026-99-99T99:99:99Z"), None);
+        assert_eq!(parse_iso8601("2026-02-29T12:00:00Z"), None);
+        assert_eq!(parse_iso8601("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(parse_iso8601("2026/11/06T16:39:59Z"), None);
+        assert_eq!(parse_iso8601("2026-11-06T16:39:59Zextra"), None);
+    }
+
+    #[test]
+    fn finite_numbers_only() {
+        assert_eq!(num(&serde_json::json!(42.5)), Some(42.5));
+        assert_eq!(num(&serde_json::json!(" 12.25 ")), Some(12.25));
+        assert_eq!(num(&serde_json::json!("NaN")), None);
+        assert_eq!(num(&serde_json::json!("inf")), None);
+        assert_eq!(num(&serde_json::json!("-infinity")), None);
+    }
+
+    #[test]
+    fn private_dirs_and_writes() {
+        let base = std::env::temp_dir().join(format!("espial-util-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("a/b");
+        mkdir_private(&sub).unwrap();
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let target = sub.join("secret.json");
+        write_private(&target, b"{\"ok\":1}").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        write_private(&target, b"{\"ok\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":2}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

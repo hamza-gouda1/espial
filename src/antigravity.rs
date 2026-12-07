@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Antigravity (Google) quota, read from the Antigravity app's local server while it runs
 //! (discovery file in `~/.gemini/antigravity/daemon`). No sign-in of espial's own: Google
 //! refuses quota requests from anything but its own apps ("This client is no longer supported"),
@@ -9,14 +11,23 @@
 
 use crate::state::{FetchError, Perk, PerkKind, Snapshot, Window};
 use crate::util;
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
 
 // ---------------------------------------------------------------- the app's own login
 
-fn live_server() -> Option<(u16, String)> {
+fn current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn live_servers() -> Vec<(u16, String)> {
     let dir = util::home().join(".gemini/antigravity/daemon");
-    let mut best: Option<(std::time::SystemTime, u16, String)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let uid = current_uid();
+    let mut found: Vec<(std::time::SystemTime, u16, String)> = Vec::new();
+    for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !(name.starts_with("hub_") && name.ends_with(".json")) {
             continue;
@@ -27,15 +38,33 @@ fn live_server() -> Option<(u16, String)> {
         else {
             continue;
         };
-        let (Some(pid), Some(port), Some(csrf)) = (
+        let (Some(pid), Some(port_u64), Some(csrf)) = (
             v["pid"].as_i64(),
             v["httpPort"].as_u64(),
             v["csrfToken"].as_str(),
         ) else {
             continue;
         };
+        if pid <= 0 {
+            continue;
+        }
+        let Ok(port) = u16::try_from(port_u64) else {
+            continue;
+        };
+        if port == 0 || csrf.is_empty() {
+            continue;
+        }
+        let proc_dir = format!("/proc/{pid}");
+        if let Some(expected_uid) = uid {
+            let Ok(meta) = std::fs::metadata(&proc_dir) else {
+                continue;
+            };
+            if meta.uid() != expected_uid {
+                continue;
+            }
+        }
         // The pid must still be Antigravity's language server (pids get reused).
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = std::fs::read(format!("{proc_dir}/cmdline")).unwrap_or_default();
         if !String::from_utf8_lossy(&cmdline).contains("language_server") {
             continue;
         }
@@ -43,26 +72,32 @@ fn live_server() -> Option<(u16, String)> {
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, ..)| mtime > *t) {
-            best = Some((mtime, port as u16, csrf.to_string()));
-        }
+        found.push((mtime, port, csrf.to_string()));
     }
-    best.map(|(_, port, csrf)| (port, csrf))
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found
+        .into_iter()
+        .map(|(_, port, csrf)| (port, csrf))
+        .collect()
 }
 
-fn local_call(port: u16, csrf: &str, method: &str) -> Result<Value, FetchError> {
+fn local_call(
+    agent: &ureq::Agent,
+    port: u16,
+    csrf: &str,
+    method: &str,
+) -> Result<Value, FetchError> {
     let url =
         format!("http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}");
-    let mut resp = util::http()
+    let mut resp = agent
         .post(&url)
         .header("Connect-Protocol-Version", "1")
         .header("x-codeium-csrf-token", csrf)
-        .send_json(json!({}))
+        .content_type("application/json")
+        .send(b"{}" as &[u8])
         .map_err(|_| FetchError::offline("Antigravity app is closed"))?;
     match resp.status().as_u16() {
-        200 => resp
-            .body_mut()
-            .read_json::<Value>()
+        200 => util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
             .map_err(|e| FetchError::other(format!("unexpected Antigravity reply: {e}"))),
         code => Err(FetchError::other(format!(
             "Antigravity app replied HTTP {code}"
@@ -72,16 +107,32 @@ fn local_call(port: u16, csrf: &str, method: &str) -> Result<Value, FetchError> 
 
 /// Quota of whatever account the Antigravity app is signed in to right now.
 pub fn fetch_app(keep: &[String]) -> Result<Snapshot, FetchError> {
-    let (port, csrf) =
-        live_server().ok_or_else(|| FetchError::offline("Antigravity app is closed"))?;
-    let quota = local_call(port, &csrf, "RetrieveUserQuotaSummary")?;
+    let candidates = live_servers();
+    if candidates.is_empty() {
+        return Err(FetchError::offline("Antigravity app is closed"));
+    }
+    let agent = util::http_no_redirects();
+    let mut last_err = FetchError::offline("Antigravity app is closed");
+    let mut active: Option<(u16, String, Value)> = None;
+    for (port, csrf) in candidates {
+        match local_call(&agent, port, &csrf, "RetrieveUserQuotaSummary") {
+            Ok(q) => {
+                active = Some((port, csrf, q));
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    let (port, csrf, quota) = active.ok_or(last_err)?;
     let (windows, perks) = parse_summary(quota.get("response").unwrap_or(&quota), keep);
     let mut snap = Snapshot {
         windows,
         perks,
         ..Default::default()
     };
-    if let Ok(status) = local_call(port, &csrf, "GetUserStatus") {
+    if let Ok(status) = local_call(&agent, port, &csrf, "GetUserStatus") {
         let us = &status["userStatus"];
         snap.email = us["email"].as_str().map(str::to_string);
         snap.account_key = snap.email.as_deref().map(str::to_lowercase);

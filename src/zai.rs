@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Z.ai GLM Coding Plan quota. The API key lives in GNOME Keyring (via `secret-tool`).
 
 use crate::keyring;
@@ -23,8 +25,8 @@ fn key(id: &str) -> Result<String, FetchError> {
 }
 
 /// Reset packs (free 5-hour / weekly resets). Best effort: any failure just means none shown.
-fn reset_packs(key: &str) -> Vec<Perk> {
-    let Ok(mut resp) = util::http()
+fn reset_packs(agent: &ureq::Agent, key: &str) -> Vec<Perk> {
+    let Ok(mut resp) = agent
         .get(RESETS_URL)
         .header("Authorization", &format!("Bearer {key}"))
         .header("User-Agent", util::USER_AGENT)
@@ -35,15 +37,14 @@ fn reset_packs(key: &str) -> Vec<Perk> {
     if resp.status().as_u16() != 200 {
         return Vec::new();
     }
-    resp.body_mut()
-        .read_json::<Value>()
+    util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
         .map(|v| parse_resets(&v))
         .unwrap_or_default()
 }
 
 /// Z.ai sends either epoch milliseconds or "2026-11-23 23:40:10" in China time (UTC+8).
 fn expire_time(v: &Value) -> Option<i64> {
-    if let Some(t) = v.as_f64() {
+    if let Some(t) = util::num(v) {
         return Some(if t > 1e12 {
             (t / 1000.0) as i64
         } else {
@@ -51,8 +52,13 @@ fn expire_time(v: &Value) -> Option<i64> {
         });
     }
     let s = v.as_str()?.trim();
-    if s.contains('T') {
-        return util::parse_iso8601(s);
+    if let Some((_, time_part)) = s.split_once('T') {
+        let has_tz =
+            time_part.ends_with(['Z', 'z']) || time_part.contains('+') || time_part.contains('-');
+        if has_tz {
+            return util::parse_iso8601(s);
+        }
+        return util::parse_iso8601(&format!("{s}+08:00"));
     }
     util::parse_iso8601(&format!("{}+08:00", s.replacen(' ', "T", 1)))
 }
@@ -90,7 +96,8 @@ fn parse_resets(v: &Value) -> Vec<Perk> {
 
 pub fn fetch(id: &str) -> Result<Snapshot, FetchError> {
     let k = key(id)?;
-    let mut resp = util::http()
+    let agent = util::http();
+    let mut resp = agent
         .get(QUOTA_URL)
         .header("Authorization", &format!("Bearer {k}"))
         .header("Accept", "application/json")
@@ -98,9 +105,7 @@ pub fn fetch(id: &str) -> Result<Snapshot, FetchError> {
         .call()
         .map_err(|e| FetchError::other(format!("network: {e}")))?;
     let v: Value = match resp.status().as_u16() {
-        200 => resp
-            .body_mut()
-            .read_json()
+        200 => util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
             .map_err(|e| FetchError::other(format!("unexpected Z.ai reply: {e}")))?,
         401 | 403 => return Err(FetchError::auth("API key rejected")),
         429 => {
@@ -111,7 +116,7 @@ pub fn fetch(id: &str) -> Result<Snapshot, FetchError> {
         code => return Err(FetchError::other(format!("Z.ai HTTP {code}"))),
     };
     let mut snap = parse(&v)?;
-    snap.perks = reset_packs(&k);
+    snap.perks = reset_packs(&agent, &k);
     Ok(snap)
 }
 
@@ -166,7 +171,7 @@ fn parse(v: &Value) -> Result<Snapshot, FetchError> {
         snap.windows.push(Window {
             group: None,
             name,
-            used_pct: pct,
+            used_pct: pct.clamp(0.0, 100.0),
             resets_at: reset,
             window_mins: None,
             detail,

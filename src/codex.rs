@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Codex quota through the official CLI's app-server (`account/rateLimits/read`).
 //!
 //! Each account has its own `CODEX_HOME`, so the official binary signs in, stores and renews
@@ -7,11 +9,13 @@ use crate::config::Config;
 use crate::state::{FetchError, Perk, PerkKind, Snapshot, Window};
 use crate::util;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Where the ChatGPT desktop app ships its codex CLI on Linux.
 const BUNDLED: &str = "/usr/lib/chatgpt/resources/codex";
@@ -45,12 +49,36 @@ pub fn fetch(bin: &Path, home: &Path) -> Result<Snapshot, FetchError> {
     let stdout = child.stdout.take().expect("stdout is piped");
 
     let (tx, rx) = mpsc::channel::<Value>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if tx.send(v).is_err() {
-                    break;
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = match (&mut reader)
+                .take(MAX_LINE_BYTES as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            if buf.len() >= MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+                // Drain oversized line remainder before continuing.
+                let mut discard = [0u8; 4096];
+                while let Ok(read_n) = reader.read(&mut discard) {
+                    if read_n == 0 || discard[..read_n].contains(&b'\n') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                if let Ok(v) = serde_json::from_str::<Value>(s) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -91,7 +119,16 @@ pub fn fetch(bin: &Path, home: &Path) -> Result<Snapshot, FetchError> {
         }
     }
     drop(stdin);
+    drop(rx);
     shutdown(&mut child);
+    // Join promptly if stdout closed cleanly with the child.
+    let join_until = Instant::now() + Duration::from_millis(200);
+    while !reader_handle.is_finished() && Instant::now() < join_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if reader_handle.is_finished() {
+        let _ = reader_handle.join();
+    }
 
     match limits {
         None => Err(FetchError::other(if wrote {
@@ -106,6 +143,10 @@ pub fn fetch(bin: &Path, home: &Path) -> Result<Snapshot, FetchError> {
                 "sign in",
                 "log in",
                 "login",
+                "not logged in",
+                "unauthorized",
+                "401",
+                "expired",
                 "refresh token",
             ]
             .iter()
@@ -165,7 +206,9 @@ fn parse(r: &Value, account: Option<&Value>) -> Snapshot {
             snap.windows.push(Window {
                 group: group.clone(),
                 name: window_name(mins),
-                used_pct: util::num(&w["usedPercent"]).unwrap_or(0.0),
+                used_pct: util::num(&w["usedPercent"])
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 100.0),
                 resets_at: w.get("resetsAt").and_then(Value::as_i64),
                 window_mins: mins,
                 detail: None,

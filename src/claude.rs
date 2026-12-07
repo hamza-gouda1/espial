@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Claude subscription quota (`/api/oauth/usage`, the data behind Claude Code's `/usage`).
 //!
 //! Each account is signed in with the official `claude auth login` into its own
@@ -9,6 +11,7 @@ use crate::state::{ErrKind, FetchError, Perk, PerkKind, Snapshot, Window};
 use crate::util;
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,6 +51,7 @@ pub fn has_login(home: &Path) -> bool {
 pub fn fetch(home: &Path, may_refresh: bool) -> Result<Snapshot, FetchError> {
     let creds = read_creds(home)?;
     let mut tok = token(&creds).ok_or_else(|| FetchError::auth("not signed in"))?;
+    let agent = util::http();
     let expiring = creds
         .pointer("/claudeAiOauth/expiresAt")
         .and_then(Value::as_i64)
@@ -56,12 +60,12 @@ pub fn fetch(home: &Path, may_refresh: bool) -> Result<Snapshot, FetchError> {
         if !may_refresh {
             return Err(FetchError::auth("login expired"));
         }
-        tok = refresh(home, &tok)?;
+        tok = refresh(&agent, home, &tok)?;
     }
-    let usage = match get_usage(&tok) {
+    let usage = match get_usage(&agent, &tok) {
         Err(e) if e.kind == ErrKind::Auth && may_refresh => {
-            let fresh = refresh(home, &tok)?;
-            get_usage(&fresh)?
+            let fresh = refresh(&agent, home, &tok)?;
+            get_usage(&agent, &fresh)?
         }
         other => other?,
     };
@@ -87,12 +91,13 @@ fn body_snippet(mut resp: ureq::http::Response<ureq::Body>) -> String {
         .read_to_string()
         .unwrap_or_default()
         .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
         .take(160)
         .collect()
 }
 
-fn get_usage(tok: &str) -> Result<Value, FetchError> {
-    let mut resp = util::http()
+fn get_usage(agent: &ureq::Agent, tok: &str) -> Result<Value, FetchError> {
+    let mut resp = agent
         .get(USAGE_URL)
         .header("Authorization", &format!("Bearer {tok}"))
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -101,9 +106,7 @@ fn get_usage(tok: &str) -> Result<Value, FetchError> {
         .call()
         .map_err(|e| FetchError::other(format!("network: {e}")))?;
     match resp.status().as_u16() {
-        200 => resp
-            .body_mut()
-            .read_json::<Value>()
+        200 => util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
             .map_err(|e| FetchError::other(format!("unexpected usage reply: {e}"))),
         401 => Err(FetchError::auth("login expired")),
         403 => Err(FetchError::auth(format!(
@@ -121,11 +124,12 @@ fn get_usage(tok: &str) -> Result<Value, FetchError> {
 }
 
 /// Renew this account's login. Returns the access token to use.
-fn refresh(home: &Path, used: &str) -> Result<String, FetchError> {
+fn refresh(agent: &ureq::Agent, home: &Path, used: &str) -> Result<String, FetchError> {
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
         .open(home.join(".espial-refresh.lock"))?;
     lock.lock()?;
 
@@ -152,20 +156,21 @@ fn refresh(home: &Path, used: &str) -> Result<String, FetchError> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_SCOPES.to_string());
 
-    let mut resp = util::http()
+    let body = serde_json::to_vec(&json!({
+        "grant_type": "refresh_token",
+        "refresh_token": rt,
+        "client_id": CLIENT_ID,
+        "scope": scope,
+    }))
+    .map_err(|e| FetchError::other(e.to_string()))?;
+    let mut resp = agent
         .post(TOKEN_URL)
         .header("User-Agent", util::USER_AGENT)
-        .send_json(json!({
-            "grant_type": "refresh_token",
-            "refresh_token": rt,
-            "client_id": CLIENT_ID,
-            "scope": scope,
-        }))
+        .content_type("application/json")
+        .send(&body)
         .map_err(|e| FetchError::other(format!("token renewal: {e}")))?;
     let v: Value = match resp.status().as_u16() {
-        200 => resp
-            .body_mut()
-            .read_json()
+        200 => util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
             .map_err(|e| FetchError::other(format!("unexpected token reply: {e}")))?,
         400 | 401 | 403 => {
             return Err(FetchError::auth(format!(
@@ -194,9 +199,15 @@ fn refresh(home: &Path, used: &str) -> Result<String, FetchError> {
     if let Some(nrt) = v.get("refresh_token").and_then(Value::as_str) {
         o.insert("refreshToken".into(), json!(nrt));
     }
-    if let Some(secs) = v.get("expires_in").and_then(Value::as_i64) {
-        o.insert("expiresAt".into(), json!((util::now() + secs) * 1000));
-    }
+    let secs = v
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .filter(|&s| s > 0)
+        .unwrap_or(3600);
+    o.insert(
+        "expiresAt".into(),
+        json!(util::now().saturating_add(secs).saturating_mul(1000)),
+    );
     if let Some(s) = v.get("scope").and_then(Value::as_str) {
         o.insert(
             "scopes".into(),
@@ -221,7 +232,8 @@ fn extra_usage(x: &Value) -> Option<Perk> {
     if x["is_enabled"].as_bool() != Some(true) {
         return None;
     }
-    let scale = 10f64.powi(x["decimal_places"].as_i64().unwrap_or(2) as i32);
+    let places = x["decimal_places"].as_i64().unwrap_or(2).clamp(0, 6) as i32;
+    let scale = 10f64.powi(places);
     let cur = x["currency"].as_str().unwrap_or("USD");
     let used = util::num(&x["used_credits"]).map(|u| u / scale);
     let limit = util::num(&x["monthly_limit"]).map(|l| l / scale);
@@ -261,7 +273,7 @@ fn parse(v: &Value, home: &Path, creds: &Value) -> Snapshot {
                 let kind = l.get("kind").and_then(Value::as_str).unwrap_or("limit");
                 snap.windows.push(Window {
                     name: limit_name(kind),
-                    used_pct: pct,
+                    used_pct: pct.clamp(0.0, 100.0),
                     resets_at: resets(l),
                     ..Default::default()
                 });
@@ -282,7 +294,7 @@ fn parse(v: &Value, home: &Path, creds: &Value) -> Snapshot {
                 };
                 snap.windows.push(Window {
                     name: name.into(),
-                    used_pct: pct,
+                    used_pct: pct.clamp(0.0, 100.0),
                     resets_at: resets(w),
                     ..Default::default()
                 });
