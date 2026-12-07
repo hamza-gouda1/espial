@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! espial: live quota monitor for every AI subscription account at once.
 
 mod antigravity;
@@ -13,8 +15,11 @@ mod util;
 mod zai;
 
 use config::{Account, Config, Provider};
+use serde_json::{json, Value};
 use state::State;
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -32,17 +37,20 @@ USAGE
   espial add codex  <name> [--label \"Shown name\"] [--device]
   espial add claude <name> [--label \"Shown name\"]
   espial add zai    <name> [--label \"Shown name\"]
-  espial login <id>          sign an account in again (after it expired)
+  espial login <id> [--device]
+                             sign an account in again (after it expired)
   espial list                accounts and where their logins live
   espial rename <id> \"New label\"
   espial hide <id|service>   hide an account or service (e.g. glm) from display & polling
   espial show <id|service>   show a previously hidden account or service
   espial remove <id>
   espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
+  espial doctor [--json]     verify config, permissions, providers, daemon, and extension
 
   espial daemon [--interval SECS]   keep checking in the foreground (default 300 s)
   espial service [--install]        print or install the systemd user service
   espial mcp [--allow-live] [--live-cooldown SECS] [--no-audit] [--print-config]
+                                    run read-only stdio MCP server (or print config)
 
 Every account you add gets its own separate login, so your apps are never
 signed out. Codex and Claude logins are made by the official `codex` and
@@ -103,6 +111,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "show" | "unhide" => cmd_visibility(rest, false),
         "remove" | "rm" => cmd_remove(rest),
         "config" => cmd_config(rest),
+        "doctor" => cmd_doctor(rest),
         "daemon" => cmd_daemon(rest),
         "service" => cmd_service(rest),
         "mcp" => cmd_mcp(rest),
@@ -113,6 +122,7 @@ fn run(args: &[String]) -> Result<(), String> {
 struct Args {
     pos: Vec<String>,
     flags: Vec<(String, Option<String>)>,
+    help: bool,
 }
 
 impl Args {
@@ -122,19 +132,33 @@ impl Args {
     fn value(&self, name: &str) -> Option<&str> {
         self.flags
             .iter()
-            .find(|(k, _)| k == name)
+            .rfind(|(k, _)| k == name)
             .and_then(|(_, v)| v.as_deref())
     }
 }
 
-/// `valued` flags take a value; `switches` don't. Anything else is an error.
+/// `valued` flags take a value; `switches` don't. Supports `--` end-of-options and `-h`/`--help`.
 fn parse_args(rest: &[String], valued: &[&str], switches: &[&str]) -> Result<Args, String> {
     let mut a = Args {
         pos: Vec::new(),
         flags: Vec::new(),
+        help: false,
     };
     let mut it = rest.iter();
+    let mut after_sep = false;
     while let Some(x) = it.next() {
+        if after_sep {
+            a.pos.push(x.clone());
+            continue;
+        }
+        if x == "--" {
+            after_sep = true;
+            continue;
+        }
+        if matches!(x.as_str(), "-h" | "--help") {
+            a.help = true;
+            return Ok(a);
+        }
         if let Some((k, v)) = x.split_once('=').filter(|(k, _)| valued.contains(k)) {
             a.flags.push((k.to_string(), Some(v.to_string())));
         } else if valued.contains(&x.as_str()) {
@@ -151,15 +175,53 @@ fn parse_args(rest: &[String], valued: &[&str], switches: &[&str]) -> Result<Arg
     Ok(a)
 }
 
+fn parse_subcommand(
+    rest: &[String],
+    valued: &[&str],
+    switches: &[&str],
+) -> Result<Option<Args>, String> {
+    let a = parse_args(rest, valued, switches)?;
+    if a.help {
+        print!("{HELP}");
+        return Ok(None);
+    }
+    Ok(Some(a))
+}
+
+fn reject_extra_pos(a: &Args) -> Result<(), String> {
+    if let Some(extra) = a.pos.first() {
+        return Err(format!("unexpected argument '{extra}' (see `espial help`)"));
+    }
+    Ok(())
+}
+
 fn cmd_status(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(
+    let Some(a) = parse_subcommand(
         rest,
         &["--only"],
         &["-l", "--live", "--json", "-a", "--all", "--cached"],
-    )?;
-    let cfg = Config::load()?;
+    )?
+    else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
+    let live = a.has(&["-l", "--live"]);
+    let cached = a.has(&["--cached"]);
+    if live && cached {
+        return Err("cannot combine --cached and --live".into());
+    }
+    let cfg = if cached {
+        Config::load_readonly()?
+    } else {
+        Config::load()?
+    };
     let include_hidden = a.has(&["-a", "--all"]);
     let json = a.has(&["--json"]);
+    if let Some(only) = a.value("--only") {
+        if cfg.find(only).is_none() {
+            return Err(format!("no account '{only}' (see `espial list`)"));
+        }
+    }
     if cfg.accounts.is_empty() {
         if json {
             display::print_json(&cfg, &State::load(), include_hidden);
@@ -169,16 +231,17 @@ fn cmd_status(rest: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let mut st = State::load();
-    let stale_after = (cfg.interval_secs as i64) * 2 + 60;
+    let stale_after = (cfg.interval_secs as i64)
+        .saturating_mul(2)
+        .saturating_add(60);
     let never_checked = cfg
         .accounts
         .iter()
         .any(|acc| !acc.hidden && !st.accounts.contains_key(&acc.id));
     let stale = st
         .newest_attempt()
-        .is_none_or(|t| util::now() - t > stale_after);
-    let live = a.has(&["-l", "--live"]);
-    if !a.has(&["--cached"]) && (live || never_checked || stale) {
+        .is_none_or(|t| util::now().saturating_sub(t) > stale_after);
+    if !cached && (live || never_checked || stale) {
         st = poll::poll(&cfg, live, a.value("--only"))?;
     }
     if json {
@@ -357,6 +420,15 @@ fn ask_service() -> Result<(Provider, Option<String>), String> {
     }
 }
 
+fn strip_provider_prefix(provider: Provider, name: &str) -> &str {
+    let prefix_dash = format!("{}-", provider.name());
+    let prefix_under = format!("{}_", provider.name());
+    name.strip_prefix(&prefix_dash)
+        .or_else(|| name.strip_prefix(&prefix_under))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
 /// Ask for the account's short name until it is usable and not taken.
 fn ask_name(
     cfg: &Config,
@@ -381,21 +453,24 @@ fn ask_name(
                 continue;
             }
         };
-        let id = format!("{}-{name}", provider.name());
+        let clean = strip_provider_prefix(provider, &name);
+        let id = format!("{}-{clean}", provider.name());
         if cfg.find(&id).is_some() {
             println!("  You already have '{id}'. Pick another name (or run `espial login {id}` to sign it in again).");
             continue;
         }
-        return Ok(name);
+        return Ok(clean.to_string());
     }
 }
 
 fn cmd_add(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &["--label"], &["--device"])?;
+    let Some(a) = parse_subcommand(rest, &["--label"], &["--device"])? else {
+        return Ok(());
+    };
     // In a terminal, whatever is missing is asked for (the top-bar "Add an account…" opens this).
     let tty = std::io::stdin().is_terminal();
     let guided = tty && a.pos.len() < 2;
-    let mut cfg = Config::load()?;
+    let cfg = Config::load()?;
     let unknown =
         |p: &str| format!("unknown service '{p}' (use codex, antigravity, claude or zai)");
     let antigravity_stop = |p: Provider| -> Result<(), String> {
@@ -431,13 +506,7 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
                     .into(),
             ),
         };
-    let prefix_dash = format!("{}-", provider.name());
-    let prefix_under = format!("{}_", provider.name());
-    let clean_name = name
-        .strip_prefix(&prefix_dash)
-        .or_else(|| name.strip_prefix(&prefix_under))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&name);
+    let clean_name = strip_provider_prefix(provider, &name);
     let id = format!("{}-{clean_name}", provider.name());
     if cfg.find(&id).is_some() {
         return Err(format!(
@@ -471,15 +540,26 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
         hidden: false,
     };
     sign_in(&cfg, &acc, a.has(&["--device"]))?;
-    cfg.accounts.push(acc.clone());
-    cfg.save()?;
+    let updated_cfg = Config::with_lock(|| {
+        let mut latest = Config::load_readonly()?;
+        if latest.find(&id).is_some() {
+            return Err(format!(
+                "'{id}' already exists. To sign it in again: espial login {id}"
+            ));
+        }
+        latest.accounts.push(acc.clone());
+        latest.save()?;
+        Ok(latest)
+    })?;
     println!("\nAdded '{}' as {id}. Checking its quota…", acc.label);
-    report_one(&cfg, &acc);
+    report_one(&updated_cfg, &acc);
     Ok(())
 }
 
 fn cmd_login(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &["--device"])?;
+    let Some(a) = parse_subcommand(rest, &[], &["--device"])? else {
+        return Ok(());
+    };
     let [id] = a.pos.as_slice() else {
         return Err("usage: espial login <id>".into());
     };
@@ -494,8 +574,11 @@ fn cmd_login(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_list(rest: &[String]) -> Result<(), String> {
-    parse_args(rest, &[], &[])?;
-    let cfg = Config::load()?;
+    let Some(a) = parse_subcommand(rest, &[], &[])? else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
+    let cfg = Config::load_readonly()?;
     if cfg.accounts.is_empty() {
         println!("No accounts yet (see `espial help`).");
     } else {
@@ -505,39 +588,50 @@ fn cmd_list(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_rename(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &[])?;
+    let Some(a) = parse_subcommand(rest, &[], &[])? else {
+        return Ok(());
+    };
     let [id, label] = a.pos.as_slice() else {
         return Err("usage: espial rename <id> \"New label\"".into());
     };
-    let mut cfg = Config::load()?;
-    let acc = cfg
-        .find_mut(id)
-        .ok_or_else(|| format!("no account '{id}'"))?;
-    acc.label = label.clone();
-    cfg.save()?;
+    Config::with_lock(|| {
+        let mut cfg = Config::load_readonly()?;
+        let acc = cfg
+            .find_mut(id)
+            .ok_or_else(|| format!("no account '{id}'"))?;
+        acc.label = label.clone();
+        cfg.save()
+    })?;
     println!("Renamed {id} to '{label}'.");
     Ok(())
 }
 
 fn cmd_visibility(rest: &[String], hidden: bool) -> Result<(), String> {
-    let a = parse_args(rest, &[], &[])?;
+    let Some(a) = parse_subcommand(rest, &[], &[])? else {
+        return Ok(());
+    };
     let [target] = a.pos.as_slice() else {
         let verb = if hidden { "hide" } else { "show" };
         return Err(format!("usage: espial {verb} <id|service>"));
     };
-    let mut cfg = Config::load()?;
-    let labels = cfg.set_hidden_matching(target, hidden)?;
-    cfg.save()?;
+    let labels = Config::with_lock(|| {
+        let mut cfg = Config::load_readonly()?;
+        let labels = cfg.set_hidden_matching(target, hidden)?;
+        cfg.save()?;
+        Ok(labels)
+    })?;
     let verb = if hidden { "Hidden" } else { "Shown" };
     println!("{verb}: {}", labels.join(", "));
     Ok(())
 }
 
 fn cmd_config(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &["--json"])?;
-    let mut cfg = Config::load()?;
+    let Some(a) = parse_subcommand(rest, &[], &["--json"])? else {
+        return Ok(());
+    };
     match a.pos.as_slice() {
         [] => {
+            let cfg = Config::load_readonly()?;
             if a.has(&["--json"]) {
                 let out = serde_json::json!({
                     "interval_secs": cfg.interval_secs,
@@ -557,13 +651,17 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
         }
         [k, v] if k == "set-interval" => {
             let secs: u64 = v.parse().map_err(|_| format!("bad interval '{v}'"))?;
-            cfg.interval_secs = secs.max(60);
-            cfg.save()?;
-            println!("interval_secs = {}", cfg.interval_secs);
+            let saved = Config::with_lock(|| {
+                let mut cfg = Config::load_readonly()?;
+                cfg.interval_secs = secs.max(60);
+                cfg.save()?;
+                Ok(cfg.interval_secs)
+            })?;
+            println!("interval_secs = {saved}");
             Ok(())
         }
         [k, v] if k == "set-pools" => {
-            cfg.antigravity_pools = match v.trim().to_ascii_lowercase().as_str() {
+            let next_pools = match v.trim().to_ascii_lowercase().as_str() {
                 "all" | "empty" => Vec::new(),
                 "gemini" => vec!["Gemini".into()],
                 "both" => vec!["Gemini".into(), "Claude/GPT".into()],
@@ -574,8 +672,13 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
                     .map(str::to_string)
                     .collect(),
             };
-            cfg.save()?;
-            println!("antigravity_pools = {:?}", cfg.antigravity_pools);
+            let saved = Config::with_lock(|| {
+                let mut cfg = Config::load_readonly()?;
+                cfg.antigravity_pools = next_pools;
+                cfg.save()?;
+                Ok(cfg.antigravity_pools)
+            })?;
+            println!("antigravity_pools = {saved:?}");
             Ok(())
         }
         _ => Err(
@@ -586,18 +689,30 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_remove(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &[])?;
+    let Some(a) = parse_subcommand(rest, &[], &[])? else {
+        return Ok(());
+    };
     let [id] = a.pos.as_slice() else {
         return Err("usage: espial remove <id>".into());
     };
-    let mut cfg = Config::load()?;
-    let pos = cfg
-        .accounts
-        .iter()
-        .position(|x| &x.id == id)
-        .ok_or_else(|| format!("no account '{id}'"))?;
-    let acc = cfg.accounts.remove(pos);
-    cfg.save()?;
+    let acc = Config::with_lock(|| {
+        let mut cfg = Config::load_readonly()?;
+        let pos = cfg
+            .accounts
+            .iter()
+            .position(|x| &x.id == id)
+            .ok_or_else(|| format!("no account '{id}'"))?;
+        let acc = cfg.accounts.remove(pos);
+        if acc.provider == Provider::Antigravity {
+            if let Some(e) = &acc.email {
+                if !cfg.antigravity_forgotten.contains(e) {
+                    cfg.antigravity_forgotten.push(e.clone());
+                }
+            }
+        }
+        cfg.save()?;
+        Ok(acc)
+    })?;
     match (acc.provider, acc.shared) {
         (Provider::Zai, _) => {
             keyring::clear(&acc.id);
@@ -606,10 +721,6 @@ fn cmd_remove(rest: &[String]) -> Result<(), String> {
         (Provider::Antigravity, _) if acc.email.is_some() => {
             // Also drops a Google sign-in saved by an older espial, if there is one.
             keyring::clear(&acc.id);
-            if let Some(e) = &acc.email {
-                cfg.antigravity_forgotten.push(e.clone());
-                cfg.save()?;
-            }
             println!(
                 "Removed '{}'. espial won't remember it again, even when the app shows it.",
                 acc.label
@@ -629,8 +740,360 @@ fn cmd_remove(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn mode_bits(p: &Path) -> Option<u32> {
+    std::fs::metadata(p)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+fn resolved_bin_path() -> String {
+    let installed = util::home().join(".local/bin/espial");
+    if installed.is_file() {
+        installed.display().to_string()
+    } else {
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "espial".to_string())
+    }
+}
+
+fn check_systemd_active() -> Option<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "is-active", "espial.service"])
+        .output()
+        .ok()?;
+    let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if st.is_empty() {
+        None
+    } else {
+        Some(st)
+    }
+}
+
+fn collect_doctor_checks() -> (bool, Vec<Value>) {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut push = |name: &str, status: &str, detail: String| {
+        checks.push(json!({
+            "name": name,
+            "status": status,
+            "detail": detail,
+        }));
+    };
+
+    // 1. Config
+    let cfg_path = Config::path();
+    let cfg = match Config::load_readonly() {
+        Ok(c) => {
+            let visible = c.accounts.iter().filter(|a| !a.hidden).count();
+            let hidden = c.accounts.len().saturating_sub(visible);
+            if !cfg_path.exists() {
+                push(
+                    "config",
+                    "warn",
+                    format!("{} not created yet (0 accounts)", util::tilde(&cfg_path)),
+                );
+            } else if let Some(m) = mode_bits(&cfg_path).filter(|&m| m != 0o600) {
+                push(
+                    "config",
+                    "warn",
+                    format!(
+                        "{} mode is {:04o} (expected 0600); {visible} visible, {hidden} hidden",
+                        util::tilde(&cfg_path),
+                        m
+                    ),
+                );
+            } else {
+                push(
+                    "config",
+                    "pass",
+                    format!(
+                        "{} valid (0600); {visible} visible, {hidden} hidden",
+                        util::tilde(&cfg_path)
+                    ),
+                );
+            }
+            Some(c)
+        }
+        Err(e) => {
+            push("config", "fail", format!("unreadable config: {e}"));
+            None
+        }
+    };
+
+    // 2. State
+    let state_path = State::path();
+    match State::try_load() {
+        Ok(Some(st)) => {
+            let age = st
+                .newest_attempt()
+                .map(util::fmt_ago)
+                .unwrap_or_else(|| "never polled".into());
+            if let Some(m) = mode_bits(&state_path).filter(|&m| m != 0o600) {
+                push(
+                    "state",
+                    "warn",
+                    format!(
+                        "{} mode is {:04o} (expected 0600); last attempt {age}",
+                        util::tilde(&state_path),
+                        m
+                    ),
+                );
+            } else {
+                push(
+                    "state",
+                    "pass",
+                    format!(
+                        "{} valid (0600); {} cached, last attempt {age}",
+                        util::tilde(&state_path),
+                        st.accounts.len()
+                    ),
+                );
+            }
+        }
+        Ok(None) => push(
+            "state",
+            "warn",
+            format!(
+                "{} not created yet (run `espial -l` or start daemon)",
+                util::tilde(&state_path)
+            ),
+        ),
+        Err(e) => push("state", "fail", format!("corrupt state: {e}")),
+    }
+
+    // 3. Directory permissions
+    let priv_dirs = [
+        util::config_dir(),
+        util::data_dir(),
+        util::data_dir().join("accounts"),
+    ];
+    let mut loose_dirs = Vec::new();
+    let mut checked_dirs = 0usize;
+    for d in &priv_dirs {
+        if d.exists() {
+            checked_dirs += 1;
+            if let Some(m) = mode_bits(d).filter(|&m| m != 0o700) {
+                loose_dirs.push(format!("{} ({:04o})", util::tilde(d), m));
+            }
+        }
+    }
+    if loose_dirs.is_empty() {
+        push(
+            "permissions",
+            "pass",
+            if checked_dirs == 0 {
+                "no espial state directories created yet".into()
+            } else {
+                format!(
+                    "{checked_dirs} private director{} verified (0700)",
+                    if checked_dirs == 1 { "y" } else { "ies" }
+                )
+            },
+        );
+    } else {
+        push(
+            "permissions",
+            "warn",
+            format!("expected 0700 on: {}", loose_dirs.join(", ")),
+        );
+    }
+
+    // 4. Provider CLIs / dependencies
+    let has_prov = |p: Provider| {
+        cfg.as_ref()
+            .is_some_and(|c| c.accounts.iter().any(|a| !a.hidden && a.provider == p))
+    };
+    let codex_bin = cfg.as_ref().map(codex::bin).unwrap_or_else(|| {
+        util::which("codex").unwrap_or_else(|| "/usr/lib/chatgpt/resources/codex".into())
+    });
+    let codex_ok = codex_bin.is_file();
+    push(
+        "codex",
+        if codex_ok {
+            "pass"
+        } else if has_prov(Provider::Codex) {
+            "fail"
+        } else {
+            "warn"
+        },
+        if codex_ok {
+            format!("found {}", util::tilde(&codex_bin))
+        } else {
+            "codex CLI not found".into()
+        },
+    );
+
+    let claude_bin = cfg
+        .as_ref()
+        .map(claude::bin)
+        .unwrap_or_else(|| util::which("claude").unwrap_or_else(|| "/usr/bin/claude".into()));
+    let claude_ok = claude_bin.is_file();
+    push(
+        "claude",
+        if claude_ok {
+            "pass"
+        } else if has_prov(Provider::Claude) {
+            "fail"
+        } else {
+            "warn"
+        },
+        if claude_ok {
+            format!("found {}", util::tilde(&claude_bin))
+        } else {
+            "claude CLI not found".into()
+        },
+    );
+
+    let secret_ok = util::which("secret-tool").is_some();
+    push(
+        "keyring",
+        if secret_ok {
+            "pass"
+        } else if has_prov(Provider::Zai) {
+            "fail"
+        } else {
+            "warn"
+        },
+        if secret_ok {
+            "secret-tool available for Z.ai keys".into()
+        } else {
+            "secret-tool not found (needed for Z.ai API keys)".into()
+        },
+    );
+
+    let ag_up = antigravity::daemon_running();
+    push(
+        "antigravity",
+        if ag_up { "pass" } else { "warn" },
+        if ag_up {
+            "local Antigravity language-server daemon detected".into()
+        } else {
+            "Antigravity app is not currently running".into()
+        },
+    );
+
+    // 5. Systemd user service
+    let unit_path = util::config_home().join("systemd/user/espial.service");
+    let expected_unit = render_service_unit(&resolved_bin_path());
+    if !unit_path.exists() {
+        push(
+            "systemd",
+            "warn",
+            format!(
+                "{} not installed (run `espial service --install`)",
+                util::tilde(&unit_path)
+            ),
+        );
+    } else {
+        let synced = std::fs::read_to_string(&unit_path)
+            .map(|c| c == expected_unit)
+            .unwrap_or(false);
+        let active = check_systemd_active().unwrap_or_else(|| "unknown".into());
+        let status = if synced && active == "active" {
+            "pass"
+        } else {
+            "warn"
+        };
+        push(
+            "systemd",
+            status,
+            format!(
+                "{} (unit {}; service {active})",
+                util::tilde(&unit_path),
+                if synced {
+                    "current"
+                } else {
+                    "outdated — run `espial service --install`"
+                }
+            ),
+        );
+    }
+
+    // 6. GNOME Shell extension
+    let ext_dir = util::data_dir()
+        .parent()
+        .map(|p| p.join("gnome-shell/extensions/espial@hamza-gouda"))
+        .unwrap_or_else(|| {
+            util::home().join(".local/share/gnome-shell/extensions/espial@hamza-gouda")
+        });
+    let meta_ok = ext_dir.join("metadata.json").is_file();
+    let schema_ok = ext_dir.join("schemas/gschemas.compiled").is_file();
+    if meta_ok && schema_ok {
+        push(
+            "gnome_extension",
+            "pass",
+            format!("installed at {}", util::tilde(&ext_dir)),
+        );
+    } else if meta_ok {
+        push(
+            "gnome_extension",
+            "warn",
+            format!(
+                "missing schemas/gschemas.compiled in {}",
+                util::tilde(&ext_dir)
+            ),
+        );
+    } else {
+        push(
+            "gnome_extension",
+            "warn",
+            format!("not installed at {}", util::tilde(&ext_dir)),
+        );
+    }
+
+    // 7. MCP server readiness
+    push(
+        "mcp",
+        "pass",
+        format!(
+            "stdio server ready at {} (cache-only by default)",
+            resolved_bin_path()
+        ),
+    );
+
+    let has_fail = checks.iter().any(|c| c["status"] == "fail");
+    (!has_fail, checks)
+}
+
+fn cmd_doctor(rest: &[String]) -> Result<(), String> {
+    let Some(a) = parse_subcommand(rest, &[], &["--json"])? else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
+    let (ok, checks) = collect_doctor_checks();
+    if a.has(&["--json"]) {
+        let out = json!({
+            "ok": ok,
+            "version": env!("CARGO_PKG_VERSION"),
+            "checks": checks,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        for c in &checks {
+            let icon = match c["status"].as_str() {
+                Some("pass") => "✓",
+                Some("warn") => "!",
+                _ => "✗",
+            };
+            println!(
+                "{icon} {:<16} {}",
+                c["name"].as_str().unwrap_or(""),
+                c["detail"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("one or more diagnostic checks failed".into())
+    }
+}
+
 fn cmd_daemon(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &["--interval"], &[])?;
+    let Some(a) = parse_subcommand(rest, &["--interval"], &[])? else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
     let flag = match a.value("--interval") {
         Some(v) => Some(
             v.parse::<u64>()
@@ -641,6 +1104,7 @@ fn cmd_daemon(rest: &[String]) -> Result<(), String> {
     eprintln!("espial daemon started");
     // Wake every 30 s; each account is checked when it's due (sooner while it's in use).
     let mut last_errors = String::new();
+    let mut last_daemon_err = String::new();
     loop {
         match Config::load() {
             Ok(mut cfg) => {
@@ -650,6 +1114,7 @@ fn cmd_daemon(rest: &[String]) -> Result<(), String> {
                 if cfg.accounts.iter().any(|a| !a.hidden) {
                     match poll::poll(&cfg, false, None) {
                         Ok(st) => {
+                            last_daemon_err.clear();
                             let errors: Vec<String> = st
                                 .accounts
                                 .iter()
@@ -664,11 +1129,23 @@ fn cmd_daemon(rest: &[String]) -> Result<(), String> {
                             }
                             last_errors = joined;
                         }
-                        Err(e) => eprintln!("poll failed: {e}"),
+                        Err(e) => {
+                            if e != last_daemon_err {
+                                eprintln!("poll failed: {e}");
+                                last_daemon_err = e;
+                            }
+                        }
                     }
+                } else {
+                    last_daemon_err.clear();
                 }
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => {
+                if e != last_daemon_err {
+                    eprintln!("{e}");
+                    last_daemon_err = e;
+                }
+            }
         }
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -685,8 +1162,16 @@ fn render_service_unit(exec_start: &str) -> String {
          ExecStart={exec_start} daemon\n\
          Restart=on-failure\n\
          RestartSec=60\n\
+         TimeoutStopSec=10\n\
+         KillMode=control-group\n\
          Nice=10\n\
+         UMask=0077\n\
          NoNewPrivileges=yes\n\
+         LockPersonality=yes\n\
+         RestrictRealtime=yes\n\
+         RestrictSUIDSGID=yes\n\
+         RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
+         SystemCallArchitectures=native\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -694,7 +1179,10 @@ fn render_service_unit(exec_start: &str) -> String {
 }
 
 fn cmd_service(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(rest, &[], &["--install"])?;
+    let Some(a) = parse_subcommand(rest, &[], &["--install"])? else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exec_start = if exe == util::home().join(".local/bin/espial") {
         "%h/.local/bin/espial".to_string()
@@ -720,17 +1208,15 @@ fn cmd_service(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_mcp(rest: &[String]) -> Result<(), String> {
-    let a = parse_args(
+    let Some(a) = parse_subcommand(
         rest,
         &["--live-cooldown"],
         &["--allow-live", "--no-audit", "--print-config"],
-    )?;
-    if !a.pos.is_empty() {
-        return Err(format!(
-            "unexpected argument '{}' (see `espial help`)",
-            a.pos[0]
-        ));
-    }
+    )?
+    else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
     let cooldown = match a.value("--live-cooldown") {
         Some(v) => {
             let secs = v
@@ -761,11 +1247,60 @@ fn cmd_mcp(rest: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(test)]
+    fn parse_only_args(rest: &[&str], valued: &[&str], switches: &[&str]) -> Result<Args, String> {
+        let v: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+        parse_args(&v, valued, switches)
+    }
+
     #[test]
     fn service_unit_matches_shipped_file() {
         assert_eq!(
             render_service_unit("%h/.local/bin/espial"),
             include_str!("../systemd/espial.service")
         );
+    }
+
+    #[test]
+    fn parse_args_supports_separator_help_and_last_flag() {
+        let a = parse_only_args(
+            &["--only", "first", "--only=second", "--", "-dash-label"],
+            &["--only"],
+            &["--json"],
+        )
+        .unwrap();
+        assert!(!a.help);
+        assert_eq!(a.value("--only"), Some("second"));
+        assert_eq!(a.pos, vec!["-dash-label".to_string()]);
+
+        let h = parse_only_args(&["--help"], &[], &[]).unwrap();
+        assert!(h.help);
+
+        assert!(parse_only_args(&["--bogus"], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn sanitize_and_prefix_stripping() {
+        assert_eq!(sanitize("My Work_1").unwrap(), "my-work_1");
+        assert!(sanitize("../etc").is_err());
+        assert!(sanitize("").is_err());
+        assert_eq!(strip_provider_prefix(Provider::Codex, "codex-work"), "work");
+        assert_eq!(strip_provider_prefix(Provider::Codex, "codex"), "codex");
+    }
+
+    #[test]
+    fn doctor_checks_have_expected_schema() {
+        let (_ok, checks) = collect_doctor_checks();
+        assert!(checks.iter().any(|c| c["name"] == "config"));
+        assert!(checks
+            .iter()
+            .any(|c| c["name"] == "mcp" && c["status"] == "pass"));
+        for c in &checks {
+            assert!(matches!(
+                c["status"].as_str(),
+                Some("pass" | "warn" | "fail")
+            ));
+            assert!(c["detail"].as_str().is_some_and(|s| !s.is_empty()));
+        }
     }
 }

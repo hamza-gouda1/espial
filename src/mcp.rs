@@ -812,10 +812,7 @@ fn build_quota_payload(
     if let Some(stale) = stale_secs {
         obj.insert("stale_secs".into(), json!(stale));
     }
-    obj.insert(
-        "hidden_count".into(),
-        json!(display::hidden_account_count(cfg, st)),
-    );
+    obj.insert("hidden_count".into(), json!(display::hidden_count(cfg, st)));
     obj.insert("accounts".into(), Value::Array(accounts));
     Value::Object(obj)
 }

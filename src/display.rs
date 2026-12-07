@@ -1,3 +1,5 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Terminal table, account list and JSON output (the JSON feeds the top-bar GUI).
 
 use crate::config::{Account, Config, Provider};
@@ -181,15 +183,13 @@ pub fn hidden_count(cfg: &Config, st: &State) -> usize {
         .count()
 }
 
-pub fn hidden_account_count(cfg: &Config, st: &State) -> usize {
-    hidden_count(cfg, st)
-}
-
 struct Paint(bool);
 
 impl Paint {
     fn new() -> Self {
-        Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let dumb_term = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+        Paint(std::io::stdout().is_terminal() && !no_color && !dumb_term)
     }
     fn c(&self, code: &str, s: &str) -> String {
         if self.0 {
@@ -387,10 +387,7 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
             println!(
                 "{}  {}  {}  {}  {}  {}",
                 pad(&label, lw),
-                pad(if i == 0 { &plan } else { "" }, 6)
-                    .chars()
-                    .take(6)
-                    .collect::<String>(),
+                pad(&truncate(if i == 0 { &plan } else { "" }, 6), 6),
                 cell(w5, &p),
                 cell(ww, &p),
                 pad(&reset, 8),
@@ -542,7 +539,7 @@ pub fn print_list(cfg: &Config, st: &State) {
     let idw = cfg
         .accounts
         .iter()
-        .map(|a| a.id.len())
+        .map(|a| a.id.chars().count())
         .max()
         .unwrap_or(2)
         .max(2);

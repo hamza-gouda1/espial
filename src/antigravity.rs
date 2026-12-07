@@ -81,6 +81,10 @@ fn live_servers() -> Vec<(u16, String)> {
         .collect()
 }
 
+pub fn daemon_running() -> bool {
+    !live_servers().is_empty()
+}
+
 fn local_call(
     agent: &ureq::Agent,
     port: u16,
