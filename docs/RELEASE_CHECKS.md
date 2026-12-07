@@ -1,6 +1,6 @@
 # Release checks
 
-Record for `v0.3.0` (`2026-12-07`), verified on Ubuntu 24.04 (`x86_64`) with GNOME Shell 46.0 (Wayland). Run `./dev/check.sh` for current results on `main`.
+Record for `v0.3.1` (`2026-12-07`), verified on Ubuntu 24.04 (`x86_64`) with GNOME Shell 46.0 (Wayland). Run `./dev/check.sh` for current results on `main`.
 
 ## Verified
 

@@ -2,6 +2,12 @@
 
 All notable changes to **Espial** are documented in this file.
 
+## [0.3.1] - 2026-12-07
+
+### Fixed
+- **GNOME Shell Popup Menu Initialization (`extension.js`)**: Seed `_renderMenu()` during indicator startup and render the first loaded snapshot even while the menu is closed so GNOME Shell's `PopupMenu.open()` does not exit early on an empty menu.
+- **Headless Shell Test Harness (`dev/shelltest/`)**: Assert `ESPIAL-TEST menu-open: true` and non-empty menu text in `dev/shelltest/run.sh` so unopenable menus fail CI/QA checks.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
