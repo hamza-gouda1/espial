@@ -12,6 +12,7 @@
   <a href="https://github.com/hamza-gouda1/espial/releases/latest"><img src="https://img.shields.io/github/v/release/hamza-gouda1/espial?color=8E2A44&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/GNOME-45--49-8E2A44" alt="GNOME 45–49">
   <img src="https://img.shields.io/badge/Rust-1.89%2B-C9AE86" alt="MSRV Rust 1.89+">
+  <a href="https://mcpservers.org/servers/hamza-gouda1/espial"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org" height="20"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
 </p>
 
