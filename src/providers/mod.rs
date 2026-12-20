@@ -5,6 +5,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod deepseek;
 pub mod openrouter;
 pub mod zai;
 
@@ -23,6 +24,7 @@ pub enum Provider {
     Claude,
     Zai,
     Openrouter,
+    Deepseek,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +79,10 @@ fn fetch_zai(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
 
 fn fetch_openrouter(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
     openrouter::fetch(&ctx.acc.id)
+}
+
+fn fetch_deepseek(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
+    deepseek::fetch(&ctx.acc.id)
 }
 
 fn fetch_antigravity(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
@@ -157,6 +163,19 @@ pub const REGISTRY: &[ProviderSpec] = &[
         login_store_label: "GNOME Keyring",
         key_prompt: Some("Paste the OpenRouter API key (or management key for account balance)"),
         fetch: fetch_openrouter,
+    },
+    ProviderSpec {
+        provider: Provider::Deepseek,
+        id: "deepseek",
+        title: "DeepSeek",
+        tag: "DS",
+        aliases: &["deepseek", "ds"],
+        auth: AuthKind::Keyring,
+        busy_interval_secs: 120,
+        can_add_cli: true,
+        login_store_label: "GNOME Keyring",
+        key_prompt: Some("Paste the DeepSeek API key"),
+        fetch: fetch_deepseek,
     },
 ];
 

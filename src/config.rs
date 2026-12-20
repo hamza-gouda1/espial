@@ -332,7 +332,8 @@ mod tests {
         assert_eq!(u("gemini"), Some((Provider::Antigravity, None)));
         assert_eq!(u("c"), None); // codex or claude?
         assert_eq!(u("5"), Some((Provider::Openrouter, None)));
-        assert_eq!(u("6"), None);
+        assert_eq!(u("6"), Some((Provider::Deepseek, None)));
+        assert_eq!(u("7"), None);
         assert_eq!(u("0"), None);
         assert_eq!(u("agx"), None);
         assert_eq!(u(""), None);
