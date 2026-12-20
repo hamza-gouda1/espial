@@ -9,6 +9,8 @@ pub mod custom;
 pub mod deepseek;
 pub mod kimi;
 pub mod openrouter;
+#[cfg(test)]
+mod tests_http;
 pub mod zai;
 
 use crate::config::{Account, Config};
