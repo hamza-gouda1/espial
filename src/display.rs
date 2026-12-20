@@ -349,6 +349,15 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
         )
     );
 
+    let bal_cell = |b: &crate::state::Balance, blocked: bool, p: &Paint| {
+        let color = if blocked || !b.remaining.is_finite() || b.remaining <= 0.0 {
+            "31"
+        } else {
+            "32"
+        };
+        p.c(color, &pad(&b.formatted(), CELL))
+    };
+
     for r in &rows {
         let snap = r.snap();
         let plan = snap
@@ -368,7 +377,32 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
                 })
             };
             let (w5, ww) = (pick("5h"), pick("week"));
+            let fallback_win = (w5.is_none() && ww.is_none())
+                .then(|| snap.and_then(|s| s.windows.iter().find(|w| w.group.as_deref() == *g)))
+                .flatten();
+            let is_blocked = snap.is_some_and(|s| s.blocked.is_some());
+            let (c1, c2) = if w5.is_some() || ww.is_some() {
+                (cell(w5, &p), cell(ww, &p))
+            } else if let Some(fw) = fallback_win {
+                let right = if i == 0 {
+                    snap.and_then(|s| s.balance.as_ref())
+                        .map(|b| bal_cell(b, is_blocked, &p))
+                        .unwrap_or_else(|| cell(None, &p))
+                } else {
+                    cell(None, &p)
+                };
+                (cell(Some(fw), &p), right)
+            } else if i == 0 {
+                let left = snap
+                    .and_then(|s| s.balance.as_ref())
+                    .map(|b| bal_cell(b, is_blocked, &p))
+                    .unwrap_or_else(|| cell(None, &p));
+                (left, cell(None, &p))
+            } else {
+                (cell(None, &p), cell(None, &p))
+            };
             let reset = w5
+                .or(fallback_win)
                 .and_then(|w| w.resets_at)
                 .filter(|&t| !(has_error && t <= now))
                 .map(|t| util::fmt_dur(t - now))
@@ -382,8 +416,8 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
                 "{}  {}  {}  {}  {}  {}",
                 pad(&label, lw),
                 pad(&truncate(if i == 0 { &plan } else { "" }, 6), 6),
-                cell(w5, &p),
-                cell(ww, &p),
+                c1,
+                c2,
                 pad(&reset, 8),
                 if i == 0 { status(r, &p) } else { String::new() }
             );
@@ -504,6 +538,7 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
                 "plan": snap.and_then(|s| s.plan.clone()),
                 "blocked": snap.and_then(|s| s.blocked.clone()),
                 "headroom": snap.and_then(Snapshot::headroom),
+                "balance": snap.and_then(|s| s.balance.clone()),
                 "windows": windows,
                 "perks": snap.map(|s| s.perks.clone()).unwrap_or_default(),
                 "updated_at": r.st.and_then(|s| s.last_ok_at),
@@ -598,8 +633,13 @@ pub fn print_list(cfg: &Config, st: &State) {
                 "{} (the app's own login, read only)",
                 a.home.as_deref().unwrap_or("?")
             )
+        } else if a.provider == Provider::Custom && a.custom.as_ref().is_some_and(|c| c.no_auth) {
+            "none (no_auth)".to_string()
         } else if a.provider.uses_keyring() {
-            a.provider.spec().login_store_label.to_string()
+            match &a.region {
+                Some(reg) => format!("{} ({reg})", a.provider.spec().login_store_label),
+                None => a.provider.spec().login_store_label.to_string(),
+            }
         } else if a.provider.auth() == AuthKind::AppLocal {
             "GNOME Keyring (Google sign-in)".to_string()
         } else {

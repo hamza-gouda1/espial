@@ -12,9 +12,10 @@ mod state;
 mod util;
 
 use config::{Account, Config, Provider};
+use providers::custom::{self, CustomConfig, CustomExtract};
 use providers::{antigravity, claude, codex, AuthKind, REGISTRY};
 use serde_json::{json, Value};
-use state::State;
+use state::{Balance, Snapshot, State};
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -32,11 +33,17 @@ USAGE
   espial --json              machine-readable output (for a top bar / scripts)
 
   espial add                 guided: asks which service and a name
-  espial add codex  <name> [--label \"Shown name\"] [--device]
-  espial add claude <name> [--label \"Shown name\"]
-  espial add zai    <name> [--label \"Shown name\"]
+  espial add codex      <name> [--label \"Shown name\"] [--device]
+  espial add claude     <name> [--label \"Shown name\"]
+  espial add zai        <name> [--label \"Shown name\"]
+  espial add openrouter <name> [--label \"Shown name\"]
+  espial add deepseek   <name> [--label \"Shown name\"]
+  espial add kimi       <name> [--label \"Shown name\"] [--region global|cn]
+  espial add custom     <name> --url <https://...> [--allow-http-localhost] [--no-auth]
   espial login <id> [--device]
                              sign an account in again (after it expired)
+  espial recommend [--provider <id>] [--json]
+                             rank usable accounts by remaining quota or balance
   espial list                accounts and where their logins live
   espial rename <id> \"New label\"
   espial hide <id|service>   hide an account or service (e.g. glm) from display & polling
@@ -103,6 +110,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "status" => cmd_status(rest),
         "add" => cmd_add(rest),
         "login" => cmd_login(rest),
+        "recommend" => cmd_recommend(rest),
         "list" | "ls" => cmd_list(rest),
         "rename" => cmd_rename(rest),
         "hide" => cmd_visibility(rest, true),
@@ -294,6 +302,9 @@ fn sign_in(cfg: &Config, acc: &Account, device: bool) -> Result<(), String> {
         ));
     }
     if acc.provider.uses_keyring() {
+        if acc.provider == Provider::Custom && acc.custom.as_ref().is_some_and(|c| c.no_auth) {
+            return Ok(());
+        }
         return providers::store_keyring_secret(acc.provider, &acc.id, &acc.label);
     }
     let home = acc.home_path().ok_or("this account has no login folder")?;
@@ -345,11 +356,14 @@ fn report_one(cfg: &Config, acc: &Account) {
         return;
     }
     let Some(snap) = &s.last_ok else { return };
-    let windows: Vec<String> = snap
+    let mut summary: Vec<String> = snap
         .windows
         .iter()
         .map(|w| format!("{} {:.0}% left", w.name, w.left()))
         .collect();
+    if let Some(b) = &snap.balance {
+        summary.push(b.formatted());
+    }
     println!(
         "✓ {}  {}  plan: {}  {}",
         acc.label,
@@ -358,7 +372,7 @@ fn report_one(cfg: &Config, acc: &Account) {
             .map(util::mask_email)
             .unwrap_or_default(),
         snap.plan.as_deref().unwrap_or("?"),
-        windows.join(" · ")
+        summary.join(" · ")
     );
     let twin = cfg.accounts.iter().find(|o| {
         o.id != acc.id
@@ -464,7 +478,12 @@ fn ask_name(
 }
 
 fn cmd_add(rest: &[String]) -> Result<(), String> {
-    let Some(a) = parse_subcommand(rest, &["--label"], &["--device"])? else {
+    let Some(a) = parse_subcommand(
+        rest,
+        &["--label", "--region", "--url"],
+        &["--device", "--allow-http-localhost", "--no-auth"],
+    )?
+    else {
         return Ok(());
     };
     // In a terminal, whatever is missing is asked for (the top-bar "Add an account…" opens this).
@@ -536,6 +555,53 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
         }
         None => default_label,
     };
+    let region = match a.value("--region") {
+        Some(r) => {
+            let norm = r.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        }
+        None => None,
+    };
+    let custom_cfg = if provider == Provider::Custom {
+        let allow_http = a.has(&["--allow-http-localhost"]);
+        let no_auth = a.has(&["--no-auth"]);
+        let url = match a.value("--url") {
+            Some(u) => u.trim().to_string(),
+            None if tty => prompt("Endpoint URL (https://...): ")?,
+            None => return Err("custom accounts require --url <https://...>".into()),
+        };
+        custom::validate_url(&url, allow_http)?;
+        let extract = if tty && a.value("--url").is_none() {
+            let opt = |q: &str| -> Result<Option<String>, String> {
+                let s = prompt(q)?;
+                Ok((!s.is_empty()).then_some(s))
+            };
+            CustomExtract {
+                balance: opt("JSON path for balance (optional, e.g. data.balance): ")?,
+                used: opt("JSON path for used (optional): ")?,
+                limit: opt("JSON path for limit (optional): ")?,
+                used_pct: opt("JSON path for used % (optional): ")?,
+                plan: opt("JSON path for plan (optional): ")?,
+                reset_at: opt("JSON path for reset time (optional): ")?,
+                ..Default::default()
+            }
+        } else {
+            CustomExtract::default()
+        };
+        Some(CustomConfig {
+            url,
+            no_auth,
+            allow_http_localhost: allow_http,
+            extract,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
     let acc = Account {
         id: id.clone(),
         provider,
@@ -544,8 +610,8 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
         shared: false,
         email: None,
         hidden: false,
-        region: None,
-        custom: None,
+        region,
+        custom: custom_cfg,
     };
     sign_in(&cfg, &acc, a.has(&["--device"]))?;
     let updated_cfg = Config::with_lock(|| {
@@ -561,6 +627,110 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
     })?;
     println!("\nAdded '{}' as {id}. Checking its quota…", acc.label);
     report_one(&updated_cfg, &acc);
+    Ok(())
+}
+
+fn cmd_recommend(rest: &[String]) -> Result<(), String> {
+    let Some(a) = parse_subcommand(rest, &["--provider"], &["--json"])? else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
+    let filter_provider = match a.value("--provider") {
+        Some(p) => Some(Provider::parse(p).ok_or_else(|| {
+            format!(
+                "unknown service '{p}' (use {})",
+                providers::format_id_list("or")
+            )
+        })?),
+        None => None,
+    };
+    let cfg = Config::load_readonly()?;
+    let st = State::load();
+    let now = util::now();
+    let views = display::account_views(&cfg, &st, false, now);
+
+    struct Rec<'a> {
+        view: &'a display::AccountView<'a>,
+        headroom: Option<f64>,
+        balance: Option<&'a Balance>,
+    }
+
+    let mut items: Vec<Rec<'_>> = views
+        .iter()
+        .filter(|v| v.usable)
+        .filter(|v| filter_provider.is_none_or(|p| v.acc.provider == p))
+        .filter_map(|v| {
+            let snap = v.snap.as_ref()?;
+            let headroom = snap.headroom();
+            let balance = snap.balance.as_ref();
+            if headroom.is_none()
+                && balance.is_none_or(|b| !b.remaining.is_finite() || b.remaining <= 0.0)
+            {
+                return None;
+            }
+            Some(Rec {
+                view: v,
+                headroom,
+                balance,
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| match (a.headroom, b.headroom) {
+        (Some(ha), Some(hb)) => hb
+            .total_cmp(&ha)
+            .then_with(|| a.view.acc.id.cmp(&b.view.acc.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => {
+            let ra = a.balance.map(|x| x.remaining).unwrap_or(0.0);
+            let rb = b.balance.map(|x| x.remaining).unwrap_or(0.0);
+            rb.total_cmp(&ra)
+                .then_with(|| a.view.acc.id.cmp(&b.view.acc.id))
+        }
+    });
+
+    if a.has(&["--json"]) {
+        let to_json = |r: &Rec<'_>| {
+            json!({
+                "id": r.view.acc.id,
+                "provider": r.view.acc.provider.name(),
+                "label": r.view.acc.label,
+                "headroom_pct": r.headroom,
+                "balance": r.balance,
+                "in_app": r.view.in_app,
+                "offline": r.view.offline,
+                "plan": r.view.snap.as_ref().and_then(Snapshot::plan_ref),
+            })
+        };
+        let out = json!({
+            "generated_at": now,
+            "recommended": items.first().map(to_json),
+            "candidates": items.iter().map(to_json).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return Ok(());
+    }
+
+    if items.is_empty() {
+        println!("No usable accounts with remaining quota or balance.");
+        return Ok(());
+    }
+    for (idx, r) in items.iter().enumerate() {
+        let mark = if idx == 0 { "★" } else { " " };
+        let amount = match (r.headroom, r.balance) {
+            (Some(h), Some(b)) => format!("{h:.0}% left ({})", b.formatted()),
+            (Some(h), None) => format!("{h:.0}% left"),
+            (None, Some(b)) => b.formatted(),
+            (None, None) => "—".into(),
+        };
+        let note = if r.view.offline { " (last seen)" } else { "" };
+        println!(
+            "{mark} {:<24} {:<11} {amount}{note}",
+            r.view.acc.label,
+            r.view.acc.provider.name()
+        );
+    }
     Ok(())
 }
 
@@ -952,9 +1122,12 @@ fn collect_doctor_checks() -> (bool, Vec<Value>) {
     );
 
     let has_keyring_prov = cfg.as_ref().is_some_and(|c| {
-        c.accounts
-            .iter()
-            .any(|a| !a.hidden && a.provider.uses_keyring())
+        c.accounts.iter().any(|a| {
+            !a.hidden
+                && (a.provider.auth() == AuthKind::Keyring
+                    || (a.provider.auth() == AuthKind::OptionalKeyring
+                        && !a.custom.as_ref().is_some_and(|cc| cc.no_auth)))
+        })
     });
     let secret_ok = util::which("secret-tool").is_some();
     push(
@@ -983,6 +1156,37 @@ fn collect_doctor_checks() -> (bool, Vec<Value>) {
             "Antigravity app is not currently running".into()
         },
     );
+
+    if let Some(c) = cfg.as_ref() {
+        let mut custom_issues = Vec::new();
+        let mut custom_count = 0usize;
+        for a in c
+            .accounts
+            .iter()
+            .filter(|a| !a.hidden && a.provider == Provider::Custom)
+        {
+            custom_count += 1;
+            match &a.custom {
+                None => custom_issues.push(format!("{}: missing custom config", a.id)),
+                Some(cc) => {
+                    if let Err(e) = custom::validate_url(&cc.url, cc.allow_http_localhost) {
+                        custom_issues.push(format!("{}: {e}", a.id));
+                    }
+                }
+            }
+        }
+        if custom_count > 0 {
+            if custom_issues.is_empty() {
+                push(
+                    "custom",
+                    "pass",
+                    format!("{custom_count} custom endpoint(s) validated"),
+                );
+            } else {
+                push("custom", "fail", custom_issues.join("; "));
+            }
+        }
+    }
 
     // 5. Systemd user service
     let unit_path = util::config_home().join("systemd/user/espial.service");

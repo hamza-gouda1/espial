@@ -112,6 +112,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn plan_ref(&self) -> Option<&str> {
+        self.plan.as_deref()
+    }
+
     /// A window of the main pool (or, when there is no main pool, of the first group).
     #[cfg(test)]
     pub fn window(&self, name: &str) -> Option<&Window> {
