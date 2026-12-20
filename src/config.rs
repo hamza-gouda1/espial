@@ -27,6 +27,9 @@ pub struct Account {
     /// Hidden from the top bar, menu, default CLI output, alerts, and background polling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Optional region override for multi-region API providers (e.g. Kimi: "global" or "cn").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 impl Account {
@@ -147,6 +150,7 @@ impl Config {
                             shared: true,
                             email: None,
                             hidden: false,
+                            region: None,
                         },
                     );
                 }
@@ -165,6 +169,7 @@ impl Config {
                         shared: true,
                         email: None,
                         hidden: false,
+                        region: None,
                     });
                 }
             }
@@ -231,6 +236,7 @@ impl Config {
             shared: true,
             email: Some(email),
             hidden: false,
+            region: None,
         });
         Some(id)
     }
@@ -333,7 +339,8 @@ mod tests {
         assert_eq!(u("c"), None); // codex or claude?
         assert_eq!(u("5"), Some((Provider::Openrouter, None)));
         assert_eq!(u("6"), Some((Provider::Deepseek, None)));
-        assert_eq!(u("7"), None);
+        assert_eq!(u("7"), Some((Provider::Kimi, None)));
+        assert_eq!(u("8"), None);
         assert_eq!(u("0"), None);
         assert_eq!(u("agx"), None);
         assert_eq!(u(""), None);
@@ -350,6 +357,7 @@ mod tests {
             shared: false,
             email: None,
             hidden: false,
+            region: None,
         });
         cfg.accounts.push(Account {
             id: "claude-main".into(),
@@ -359,6 +367,7 @@ mod tests {
             shared: false,
             email: None,
             hidden: false,
+            region: None,
         });
 
         let json_default = serde_json::to_string(&cfg.accounts[0]).unwrap();

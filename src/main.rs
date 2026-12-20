@@ -544,6 +544,7 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
         shared: false,
         email: None,
         hidden: false,
+        region: None,
     };
     sign_in(&cfg, &acc, a.has(&["--device"]))?;
     let updated_cfg = Config::with_lock(|| {

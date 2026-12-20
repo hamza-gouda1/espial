@@ -664,6 +664,7 @@ mod tests {
             shared: true,
             email: None,
             hidden: false,
+            region: None,
         });
         cfg.accounts.push(Account {
             id: "zai-main".into(),
@@ -673,6 +674,7 @@ mod tests {
             shared: false,
             email: None,
             hidden: true,
+            region: None,
         });
         let mut st = State::default();
         st.accounts.insert(

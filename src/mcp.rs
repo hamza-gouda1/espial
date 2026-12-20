@@ -1729,6 +1729,7 @@ mod tests {
             shared: true,
             email: None,
             hidden: false,
+            region: None,
         });
         cfg.accounts.push(Account {
             id: "codex-b".into(),
@@ -1738,6 +1739,7 @@ mod tests {
             shared: false,
             email: None,
             hidden: false,
+            region: None,
         });
         cfg.accounts.push(Account {
             id: "claude-hidden".into(),
@@ -1747,6 +1749,7 @@ mod tests {
             shared: false,
             email: None,
             hidden: true,
+            region: None,
         });
 
         let mut st = State::default();

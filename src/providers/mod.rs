@@ -6,6 +6,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod deepseek;
+pub mod kimi;
 pub mod openrouter;
 pub mod zai;
 
@@ -25,6 +26,7 @@ pub enum Provider {
     Zai,
     Openrouter,
     Deepseek,
+    Kimi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,10 @@ fn fetch_openrouter(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
 
 fn fetch_deepseek(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
     deepseek::fetch(&ctx.acc.id)
+}
+
+fn fetch_kimi(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
+    kimi::fetch(&ctx.acc.id, ctx.acc.region.as_deref())
 }
 
 fn fetch_antigravity(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
@@ -176,6 +182,19 @@ pub const REGISTRY: &[ProviderSpec] = &[
         login_store_label: "GNOME Keyring",
         key_prompt: Some("Paste the DeepSeek API key"),
         fetch: fetch_deepseek,
+    },
+    ProviderSpec {
+        provider: Provider::Kimi,
+        id: "kimi",
+        title: "Kimi",
+        tag: "Kimi",
+        aliases: &["kimi", "moonshot"],
+        auth: AuthKind::Keyring,
+        busy_interval_secs: 120,
+        can_add_cli: true,
+        login_store_label: "GNOME Keyring",
+        key_prompt: Some("Paste the Moonshot / Kimi Open Platform API key"),
+        fetch: fetch_kimi,
     },
 ];
 

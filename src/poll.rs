@@ -359,6 +359,7 @@ mod tests {
             shared: true,
             email: email.map(str::to_string),
             hidden: false,
+            region: None,
         }
     }
 
