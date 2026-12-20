@@ -20,13 +20,17 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {
-    SERVICES,
+    accountSourceLabel,
+    balanceLevel,
     bestPool,
     evenPace,
     fmtAgo,
+    fmtBalance,
     fmtDur,
     forecastStatus,
+    hasBalance,
     hasCachedQuota,
+    hasHeadroom,
     hasQuota,
     isMain,
     level,
@@ -36,6 +40,7 @@ import {
     plainError,
     pools,
     resets,
+    resolveServices,
     selectBestAccount,
     usableResets,
     windowOf,
@@ -624,44 +629,66 @@ class QuotaIndicator extends PanelMenu.Button {
         }
 
         if (style === 'icon') {
-            attention = accounts.some(a => needsSignIn(a) || (hasQuota(a) && a.headroom < 15));
+            attention = accounts.some(a =>
+                needsSignIn(a) ||
+                (hasHeadroom(a) && !a.error && a.headroom < 15) ||
+                (hasBalance(a) && !a.error && (a.blocked || a.balance.remaining <= 0))
+            );
             this._icon.opacity = attention ? 255 : 195;
             this.accessible_name = 'Espial quota monitor';
             return;
         }
 
+        const services = resolveServices(this._data);
         const servicesWithPanelWarn = new Set();
-        for (const s of SERVICES) {
+        for (const s of services) {
             const mine = accounts.filter(a => a.provider === s.id);
             if (!mine.length)
                 continue;
             const bestAcc = selectBestAccount(mine);
-            const best = bestAcc ? bestAcc.headroom : null;
+            const hasPct = bestAcc ? hasHeadroom(bestAcc) : false;
+            const hasBal = bestAcc ? hasBalance(bestAcc) : false;
+            const best = hasPct ? bestAcc.headroom : null;
 
             if (style === 'dots') {
-                if (best === null || best < 15) {
+                if (!bestAcc || (hasPct && best < 15) || (!hasPct && (!hasBal || balanceLevel(bestAcc) === 'low'))) {
                     this._panelItems.add_child(warnIcon(11, 'esp-low'));
                     servicesWithPanelWarn.add(s.id);
                     attention = true;
                 } else {
-                    const dotClass = `esp-bg-panel-${level(best)}`;
+                    const lvl = hasPct ? level(best) : balanceLevel(bestAcc);
+                    const dotClass = `esp-bg-panel-${lvl}`;
                     this._panelItems.add_child(new St.Widget({
                         style_class: `esp-panel-dot ${dotClass}`,
                         y_align: CENTER,
                     }));
                 }
-                a11ySummary.push(`${s.title} ${best === null ? 'warning' : pct(best)}`);
+                const summary = hasPct
+                    ? pct(best)
+                    : hasBal
+                        ? fmtBalance(bestAcc.balance, {short: true})
+                        : 'warning';
+                a11ySummary.push(`${s.title} ${summary}`);
                 continue;
             }
 
             const item = new St.BoxLayout({style_class: 'esp-panel-item', y_align: CENTER});
             item.add_child(panelLabel(s.tag, 'esp-panel-name'));
 
-            if (best === null) {
+            if (!bestAcc || (!hasPct && !hasBal)) {
                 item.add_child(warnIcon(13, 'esp-low'));
                 servicesWithPanelWarn.add(s.id);
                 attention = true;
                 a11ySummary.push(`${s.title} needs sign-in`);
+            } else if (!hasPct && hasBal) {
+                const lvl = balanceLevel(bestAcc);
+                const text = fmtBalance(bestAcc.balance, {short: true});
+                const v = panelLabel(text, `esp-panel-pct esp-${lvl}`);
+                if (bestAcc.offline || bestAcc.error)
+                    v.add_style_class_name('esp-panel-muted');
+                item.add_child(v);
+                attention ||= lvl === 'low';
+                a11ySummary.push(`${s.title} ${fmtBalance(bestAcc.balance)}`);
             } else if (style === 'min') {
                 const v = panelLabel(pct(best), `esp-panel-pct esp-${level(best)}`);
                 if (bestAcc.offline || bestAcc.error)
@@ -927,7 +954,7 @@ class QuotaIndicator extends PanelMenu.Button {
         if (!all.length) {
             const empty = vbox({style_class: 'esp-provider-card', style: 'padding: 16px;'});
             empty.add_child(label('No accounts configured yet', 'esp-semi'));
-            empty.add_child(wrap('Click "Add account" below to connect Codex, Claude, or Z.ai, or sign in inside Antigravity.', 'esp-small esp-muted', TEXT_W - 32));
+            empty.add_child(wrap('Click "Add account" below to connect a provider (Codex, Claude, Z.ai, OpenRouter, DeepSeek, Kimi, or custom), or sign in inside Antigravity.', 'esp-small esp-muted', TEXT_W - 32));
             body.add_child(empty);
             return;
         }
@@ -950,24 +977,29 @@ class QuotaIndicator extends PanelMenu.Button {
             return;
         }
 
-        this._addAdviceBanner(body, visible);
+        const services = resolveServices(this._data);
+        this._addAdviceBanner(body, visible, services);
         this._addResetsBanner(body, visible, now);
 
-        for (const s of SERVICES) {
+        for (const s of services) {
             const mine = visible.filter(a => a.provider === s.id);
             if (!mine.length)
                 continue;
             const rank = a => (a.error ? 2 : a.offline ? 1 : 0);
-            mine.sort((a, b) => rank(a) - rank(b) || (b.headroom ?? -1) - (a.headroom ?? -1));
-            body.add_child(this._buildProviderCard(s, mine, now));
+            mine.sort((a, b) =>
+                rank(a) - rank(b) ||
+                ((hasHeadroom(b) ? b.headroom : -1) - (hasHeadroom(a) ? a.headroom : -1)) ||
+                ((hasBalance(b) ? b.balance.remaining : -1) - (hasBalance(a) ? a.balance.remaining : -1))
+            );
+            body.add_child(this._buildProviderCard(s, mine, now, services));
         }
     }
 
     /** Switch suggestion banner: only when a multi-account service has a clearly roomier option. */
-    _addAdviceBanner(body, accounts) {
+    _addAdviceBanner(body, accounts, services) {
         const lines = [];
-        for (const s of SERVICES) {
-            const seen = accounts.filter(a => a.provider === s.id && hasQuota(a));
+        for (const s of services) {
+            const seen = accounts.filter(a => a.provider === s.id && hasQuota(a) && hasHeadroom(a));
             if (seen.length < 2)
                 continue;
             const best = [...seen].sort((a, b) => b.headroom - a.headroom)[0];
@@ -1019,7 +1051,7 @@ class QuotaIndicator extends PanelMenu.Button {
         body.add_child(card);
     }
 
-    _buildProviderCard(service, mine, now) {
+    _buildProviderCard(service, mine, now, services) {
         const card = vbox({style_class: 'esp-provider-card'});
 
         const pHead = new St.BoxLayout({style_class: 'esp-provider-head', y_align: CENTER});
@@ -1031,7 +1063,7 @@ class QuotaIndicator extends PanelMenu.Button {
         mine.forEach((acc, idx) => {
             if (idx > 0)
                 card.add_child(new St.Widget({style_class: 'esp-divider'}));
-            card.add_child(this._buildAccountBlock(acc, now));
+            card.add_child(this._buildAccountBlock(acc, now, services));
         });
 
         return card;
@@ -1046,17 +1078,17 @@ class QuotaIndicator extends PanelMenu.Button {
         let cls = 'esp-dot-ok';
         if (acc.offline)
             cls = 'esp-dot-offline';
-        else if (acc.blocked || (acc.headroom ?? 100) < 15)
+        else if (acc.blocked || (hasHeadroom(acc) && acc.headroom < 15) || (!hasHeadroom(acc) && hasBalance(acc) && acc.balance.remaining <= 0))
             cls = 'esp-dot-low';
         else if (acc.in_app)
             cls = 'esp-dot-app';
-        else if ((acc.headroom ?? 100) < 40)
+        else if (hasHeadroom(acc) && acc.headroom < 40)
             cls = 'esp-dot-warn';
         wrapBox.set_child(new St.Widget({style_class: `esp-dot ${cls}`}));
         return wrapBox;
     }
 
-    _buildAccountBlock(acc, now) {
+    _buildAccountBlock(acc, now, services) {
         const wrapBox = vbox({style_class: 'esp-account-wrap'});
         const open = this._expanded.has(acc.id);
 
@@ -1100,12 +1132,35 @@ class QuotaIndicator extends PanelMenu.Button {
 
         const groups = pools(acc);
         const multi = groups.length > 1 || (groups[0] ?? null) !== null;
-        if (acc.windows?.length) {
+        const hasMainWindows = (acc.windows ?? []).some(isMain);
+        if (hasMainWindows) {
             for (const g of groups) {
                 if (multi)
                     col.add_child(label(g ?? 'Main', 'esp-pool-label esp-muted'));
                 col.add_child(this._buildDualMeters(acc, g, now));
             }
+        } else if (acc.windows?.length) {
+            for (const w of acc.windows) {
+                const meter = vbox({
+                    style_class: 'esp-meter',
+                    style: `width: ${TEXT_W - 28}px;`,
+                });
+                const head = new St.BoxLayout({style_class: 'esp-meter-head', y_align: CENTER});
+                head.add_child(label(w.name.toUpperCase(), 'esp-tiny esp-muted'));
+                head.add_child(label(pct(w.left_pct), `esp-num esp-${level(w.left_pct)}-text`));
+                head.add_child(new St.Widget({x_expand: true}));
+                const rightText = w.detail || (hasBalance(acc) ? fmtBalance(acc.balance) : (w.resets_at ? fmtDur(w.resets_at - now) : ''));
+                if (rightText)
+                    head.add_child(label(rightText, 'esp-tiny esp-subtle'));
+                meter.add_child(head);
+                meter.add_child(progressBar(TEXT_W - 28, 6, w.left_pct, evenPace(w, now), this._settings.get_boolean('show-pace-ticks')));
+                col.add_child(meter);
+            }
+        } else if (hasBalance(acc)) {
+            const balRow = new St.BoxLayout({style_class: 'esp-meter-head', y_align: CENTER});
+            balRow.add_child(label('BALANCE', 'esp-tiny esp-muted'));
+            balRow.add_child(label(fmtBalance(acc.balance), `esp-num esp-${balanceLevel(acc)}-text`));
+            col.add_child(balRow);
         }
 
         btn.set_child(col);
@@ -1131,7 +1186,7 @@ class QuotaIndicator extends PanelMenu.Button {
             wrapBox.add_child(errBox);
         }
 
-        const details = this._buildDetails(acc, now);
+        const details = this._buildDetails(acc, now, services);
         details.visible = open;
         wrapBox.add_child(details);
 
@@ -1191,7 +1246,7 @@ class QuotaIndicator extends PanelMenu.Button {
         return row;
     }
 
-    _buildDetails(acc, now) {
+    _buildDetails(acc, now, services) {
         const box = vbox({style_class: 'esp-details'});
         const hasErr = Boolean(acc.error);
 
@@ -1239,7 +1294,17 @@ class QuotaIndicator extends PanelMenu.Button {
                 box.add_child(row);
             }
 
+            if (hasBalance(acc)) {
+                const balRow = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
+                balRow.add_child(label('BALANCE', 'esp-caption esp-accent-text', {style: `width: ${FACT_LABEL_W}px;`}));
+                balRow.add_child(label(fmtBalance(acc.balance), `esp-tiny esp-semi esp-${balanceLevel(acc)}-text`));
+                box.add_child(balRow);
+            }
+
+            const balText = hasBalance(acc) ? fmtBalance(acc.balance) : null;
             for (const p of acc.perks ?? []) {
+                if (balText && p.kind === 'credits' && p.label === balText && !p.note && !p.expires_at)
+                    continue;
                 const row = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
                 row.add_child(label(p.kind === 'reset' ? 'RESET' : 'CREDITS', 'esp-caption esp-accent-text', {style: `width: ${FACT_LABEL_W}px;`}));
                 const count = p.count > 1 ? `${p.count}× ` : '';
@@ -1260,9 +1325,7 @@ class QuotaIndicator extends PanelMenu.Button {
         }
 
         const foot = new St.BoxLayout({style_class: 'esp-details-footer', y_align: CENTER});
-        const source = acc.provider === 'antigravity'
-            ? 'Antigravity app'
-            : acc.shared ? 'App login' : 'Own login';
+        const source = accountSourceLabel(acc, services);
         const fresh = acc.updated_at
             ? (acc.offline ? `last seen ${fmtAgo(now - acc.updated_at)}` : `updated ${fmtAgo(now - acc.updated_at)}`)
             : null;
@@ -1296,7 +1359,7 @@ class QuotaIndicator extends PanelMenu.Button {
         if (!all.length) {
             accCard.add_child(label('No accounts configured yet.', 'esp-small esp-muted'));
         } else {
-            for (const s of SERVICES) {
+            for (const s of resolveServices(this._data)) {
                 const mine = all.filter(a => a.provider === s.id);
                 if (!mine.length)
                     continue;

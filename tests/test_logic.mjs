@@ -4,11 +4,15 @@
 import assert from 'node:assert/strict';
 import {
     SERVICES,
+    accountSourceLabel,
+    balanceLevel,
     bestPool,
     evenPace,
     fmtAgo,
+    fmtBalance,
     fmtDur,
     forecastStatus,
+    hasBalance,
     hasCachedQuota,
     hasQuota,
     isMain,
@@ -19,13 +23,18 @@ import {
     plainError,
     pools,
     resets,
+    resolveServices,
     selectBestAccount,
     usableResets,
     windowOf,
 } from '../gnome-extension/espial@hamza-gouda/logic.js';
 
 // Formatting & thresholds
-assert.equal(SERVICES.length, 4);
+assert.equal(SERVICES.length, 8);
+assert.deepEqual(
+    SERVICES.map(s => s.id),
+    ['codex', 'antigravity', 'claude', 'zai', 'openrouter', 'deepseek', 'kimi', 'custom']
+);
 assert.equal(fmtDur(-10), 'now');
 assert.equal(fmtDur(0), 'now');
 assert.equal(fmtDur(45), '<1m');
@@ -40,6 +49,77 @@ assert.equal(level(15), 'warn');
 assert.equal(level(14.9), 'low');
 assert.equal(pct(68.6), '69%');
 
+// Dynamic provider resolution
+assert.deepEqual(
+    resolveServices({}).map(s => s.id),
+    SERVICES.map(s => s.id)
+);
+assert.deepEqual(
+    resolveServices({providers: []}).map(s => s.id),
+    SERVICES.map(s => s.id)
+);
+assert.deepEqual(
+    resolveServices({
+        providers: [
+            {id: 'acme', title: 'Acme AI', tag: 'ACME', auth: 'keyring'},
+            {id: 'acme', title: 'Duplicate Acme', tag: 'DUP', auth: 'cli'},
+            {id: 'beta-cloud'},
+        ],
+    }),
+    [
+        {id: 'acme', title: 'Acme AI', tag: 'ACME', auth: 'keyring'},
+        {id: 'beta-cloud', title: 'Beta Cloud', tag: 'Beta C', auth: 'custom'},
+    ]
+);
+const withFuture = resolveServices({
+    accounts: [{provider: 'future-provider'}, {provider: 'future-provider'}, {provider: 'deepseek'}],
+});
+assert.equal(withFuture.length, SERVICES.length + 1);
+assert.deepEqual(withFuture.at(-1), {
+    id: 'future-provider',
+    title: 'Future Provider',
+    tag: 'Future',
+    auth: 'custom',
+});
+
+// Account source labels
+assert.equal(accountSourceLabel({provider: 'antigravity'}), 'Antigravity app');
+assert.equal(accountSourceLabel({provider: 'zai'}), 'API key');
+assert.equal(accountSourceLabel({provider: 'openrouter'}), 'API key');
+assert.equal(accountSourceLabel({provider: 'deepseek'}), 'API key');
+assert.equal(accountSourceLabel({provider: 'kimi'}), 'API key');
+assert.equal(accountSourceLabel({provider: 'custom'}), 'API key');
+assert.equal(accountSourceLabel({provider: 'codex', shared: true}), 'App login');
+assert.equal(accountSourceLabel({provider: 'claude', shared: false}), 'Own login');
+assert.equal(
+    accountSourceLabel({provider: 'local-app'}, [{id: 'local-app', title: 'Local', tag: 'Loc', auth: 'app'}]),
+    'Local app'
+);
+
+// Balance formatting & predicates
+assert.equal(fmtBalance({remaining: 12.5, currency: 'USD'}), '$12.50 left');
+assert.equal(fmtBalance({remaining: 12.5, currency: 'USD'}, {short: true}), '$12.50');
+assert.equal(fmtBalance({remaining: 8.2, currency: 'eur'}), '€8.20 left');
+assert.equal(fmtBalance({remaining: 10, currency: 'CNY'}), '¥10.00 left');
+assert.equal(fmtBalance({remaining: -3.25, currency: 'USD'}), '-$3.25 left');
+assert.equal(fmtBalance({remaining: -3.25, currency: 'USD'}, {short: true}), '-$3.25');
+assert.equal(fmtBalance({remaining: 4.5, currency: 'CAD'}), '4.50 CAD left');
+assert.equal(fmtBalance({remaining: 4.5, currency: 'CAD'}, {short: true}), '4.50 CAD');
+assert.equal(fmtBalance({remaining: Number.NaN, currency: 'EUR'}), '€0.00 left');
+assert.equal(fmtBalance({remaining: Number.POSITIVE_INFINITY, currency: 'USD'}), '$0.00 left');
+assert.equal(fmtBalance(null), '$0.00 left');
+
+assert.equal(hasBalance({balance: {remaining: 12.5, currency: 'USD'}}), true);
+assert.equal(hasBalance({balance: {remaining: 0, currency: 'USD'}}), true);
+assert.equal(hasBalance({balance: {remaining: Number.NaN, currency: 'USD'}}), false);
+assert.equal(hasBalance({balance: null}), false);
+
+assert.equal(balanceLevel({balance: {remaining: 5, currency: 'USD'}, blocked: null}), 'ok');
+assert.equal(balanceLevel({balance: {remaining: 0, currency: 'USD'}, blocked: null}), 'low');
+assert.equal(balanceLevel({balance: {remaining: -1, currency: 'USD'}, blocked: null}), 'low');
+assert.equal(balanceLevel({balance: {remaining: 5, currency: 'USD'}, blocked: 'insufficient balance'}), 'low');
+assert.equal(balanceLevel({balance: null, blocked: null}), 'low');
+
 // Window & helper predicates
 assert.equal(isMain({name: '5h'}), true);
 assert.equal(isMain({name: 'week'}), true);
@@ -52,7 +132,11 @@ assert.equal(
 );
 assert.equal(hasQuota({headroom: 50, error: null}), true);
 assert.equal(hasQuota({headroom: 50, error: 'offline'}), false);
+assert.equal(hasQuota({headroom: null, balance: {remaining: 5, currency: 'USD'}, error: null}), true);
+assert.equal(hasQuota({headroom: null, balance: {remaining: 5, currency: 'USD'}, error: 'timeout'}), false);
+assert.equal(hasQuota({headroom: null, balance: null, error: null}), false);
 assert.equal(hasCachedQuota({headroom: 0, error: 'timeout'}), true);
+assert.equal(hasCachedQuota({headroom: null, balance: {remaining: 0, currency: 'USD'}, error: 'timeout'}), true);
 assert.equal(hasCachedQuota({headroom: null}), false);
 
 const perkAcc = {
@@ -95,9 +179,24 @@ assert.equal(
     }),
     '100/0%'
 );
+assert.equal(
+    panelNumbers({
+        headroom: 72.4,
+        windows: [{group: null, name: 'month', left_pct: 72.4}],
+    }),
+    '72%'
+);
+assert.equal(
+    panelNumbers({
+        headroom: null,
+        balance: {remaining: 12.5, currency: 'USD'},
+        windows: [],
+    }),
+    '$12.50'
+);
 assert.equal(panelNumbers({headroom: null, windows: []}), '—');
 
-// Best account selection under 0% blocked, transient error, and expired auth
+// Best account selection under 0% blocked, transient error, expired auth, and balances
 const zeroBlocked = {id: 'claude-main', headroom: 0, blocked: 'limit reached', error: null};
 assert.equal(selectBestAccount([zeroBlocked])?.id, 'claude-main');
 
@@ -110,6 +209,25 @@ assert.equal(selectBestAccount([authErr]), null);
 const healthyLow = {id: 'codex-a', headroom: 12, error: null};
 const healthyHigh = {id: 'codex-b', headroom: 75, error: null};
 assert.equal(selectBestAccount([healthyLow, healthyHigh])?.id, 'codex-b');
+
+const balLow = {id: 'deepseek-low', headroom: null, balance: {remaining: 4.5, currency: 'USD'}, error: null};
+const balHigh = {id: 'deepseek-high', headroom: null, balance: {remaining: 25, currency: 'USD'}, error: null};
+const balAuthExpired = {
+    id: 'deepseek-expired',
+    headroom: null,
+    balance: {remaining: 100, currency: 'USD'},
+    error: 'API key rejected: run `espial login deepseek-expired`',
+};
+const balTransientErr = {
+    id: 'deepseek-err',
+    headroom: null,
+    balance: {remaining: 50, currency: 'USD'},
+    error: 'network: timeout',
+};
+assert.equal(selectBestAccount([balLow, balHigh, balAuthExpired])?.id, 'deepseek-high');
+assert.equal(selectBestAccount([balLow, balTransientErr, balAuthExpired])?.id, 'deepseek-low');
+assert.equal(selectBestAccount([balTransientErr, balAuthExpired])?.id, 'deepseek-err');
+assert.equal(selectBestAccount([balAuthExpired]), null);
 
 // Even pace & forecast math
 const now = 1_000_000;

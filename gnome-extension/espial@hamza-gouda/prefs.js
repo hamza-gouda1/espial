@@ -8,13 +8,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-
-const PROVIDERS = [
-    {id: 'codex', title: 'Codex'},
-    {id: 'antigravity', title: 'Antigravity'},
-    {id: 'claude', title: 'Claude'},
-    {id: 'zai', title: 'Z.ai (GLM)'},
-];
+import {accountSourceLabel, resolveServices} from './logic.js';
 
 const PANEL_POSITIONS = [
     {id: 'center', label: 'Center (left of clock)'},
@@ -105,11 +99,11 @@ function querySystemdState(cancellable, procs) {
     });
 }
 
-function accountSubtitle(acc) {
+function accountSubtitle(acc, services) {
     const bits = [acc.id];
     if (acc.plan)
         bits.push(acc.plan);
-    bits.push(acc.provider === 'antigravity' ? 'via app' : acc.shared ? 'app login' : 'own login');
+    bits.push(accountSourceLabel(acc, services).toLowerCase());
     if (acc.hidden)
         bits.push('Hidden');
     return bits.join(' · ');
@@ -392,6 +386,7 @@ export default class EspialPreferences extends ExtensionPreferences {
             if (statusGroup.get_parent())
                 page.remove(statusGroup);
             const accounts = data.accounts ?? [];
+            const services = resolveServices(data);
 
             if (!accounts.length) {
                 const emptyGroup = new Adw.PreferencesGroup({title: 'Configured Accounts'});
@@ -403,7 +398,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 page.add(emptyGroup);
                 renderedGroups.push(emptyGroup);
             } else {
-                for (const prov of PROVIDERS) {
+                for (const prov of services) {
                     const mine = accounts.filter(a => a.provider === prov.id);
                     if (!mine.length)
                         continue;
@@ -418,7 +413,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                     for (const acc of mine) {
                         const row = new Adw.ExpanderRow({
                             title: acc.label,
-                            subtitle: accountSubtitle(acc),
+                            subtitle: accountSubtitle(acc, services),
                             use_markup: false,
                         });
 
@@ -435,7 +430,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                             try {
                                 await runAsync(bin, [show ? 'show' : 'hide', '--', acc.id], cancellable, procs);
                                 acc.hidden = !show;
-                                row.subtitle = accountSubtitle(acc);
+                                row.subtitle = accountSubtitle(acc, services);
                                 toast(show ? `Shown ${acc.label}` : `Hidden ${acc.label}`);
                                 if (show) {
                                     runAsync(bin, ['--live', '--only', acc.id, '--json', '--all'], cancellable, procs)
