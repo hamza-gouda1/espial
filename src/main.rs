@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! espial: live quota monitor for every AI subscription account at once.
 
+#![forbid(unsafe_code)]
+
 mod config;
 mod display;
 mod keyring;
@@ -60,8 +62,8 @@ USAGE
 Every account you add gets its own separate login, so your apps are never
 signed out. Codex and Claude logins are made by the official `codex` and
 `claude` sign-in and kept in ~/.local/share/espial/accounts/<id>.
-Z.ai keys are kept in GNOME Keyring. The Codex app's own login shows up
-automatically (read only).
+Z.ai, OpenRouter, DeepSeek, Kimi, and custom API keys are kept in GNOME Keyring.
+The Codex app's own login shows up automatically (read only).
 
 Antigravity accounts come from the Antigravity app: espial remembers every
 account the app has been signed in to. The open one is live; the others show
@@ -232,7 +234,9 @@ fn cmd_status(rest: &[String]) -> Result<(), String> {
         if json {
             display::print_json(&cfg, &State::load(), include_hidden);
         } else {
-            println!("No accounts yet. Add one, for example:\n  espial add codex work\n  espial add claude main\n  espial add zai main");
+            println!(
+                "No accounts yet. Add one, for example:\n  espial add codex work\n  espial add claude main\n  espial add openrouter main\n  espial add deepseek main"
+            );
         }
         return Ok(());
     }
@@ -1169,7 +1173,7 @@ fn collect_doctor_checks() -> (bool, Vec<Value>) {
             match &a.custom {
                 None => custom_issues.push(format!("{}: missing custom config", a.id)),
                 Some(cc) => {
-                    if let Err(e) = custom::validate_url(&cc.url, cc.allow_http_localhost) {
+                    if let Err(e) = custom::validate_config(cc) {
                         custom_issues.push(format!("{}: {e}", a.id));
                     }
                 }

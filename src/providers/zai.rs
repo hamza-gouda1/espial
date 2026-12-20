@@ -86,48 +86,32 @@ fn parse_resets(v: &Value) -> Vec<Perk> {
 
 pub fn fetch(id: &str) -> Result<Snapshot, FetchError> {
     let k = key(id)?;
-    let agent = util::http();
-    let mut resp = agent
-        .get(QUOTA_URL)
-        .header("Authorization", &format!("Bearer {k}"))
-        .header("Accept", "application/json")
-        .header("User-Agent", util::USER_AGENT)
-        .call()
-        .map_err(|e| FetchError::other(format!("network: {e}")))?;
-    let v: Value = match resp.status().as_u16() {
-        200 => util::read_json_bounded(&mut resp, 4 * 1024 * 1024)
-            .map_err(|e| FetchError::other(format!("unexpected Z.ai reply: {e}")))?,
-        401 | 403 => return Err(FetchError::auth("API key rejected")),
-        429 => {
-            return Err(FetchError::rate(
-                "Z.ai is rate-limiting quota checks, retrying in 15m",
-            ))
-        }
-        code => return Err(FetchError::other(format!("Z.ai HTTP {code}"))),
-    };
-    let mut snap = parse(&v)?;
+    let agent = util::http_no_redirects();
+    let v = providers::fetch_json_get(&agent, QUOTA_URL, &k, "Z.ai")?;
+    let mut snap = parse(&v, &k)?;
     snap.perks = reset_packs(&agent, &k);
     Ok(snap)
 }
 
-fn friendly_api_error(code: Option<f64>, msg: &str) -> FetchError {
+fn friendly_api_error(code: Option<f64>, msg: &str, secret: &str) -> FetchError {
+    let safe_msg = providers::redact_secret(msg, secret);
     if code == Some(401.0) {
-        return FetchError::auth(format!("Z.ai: {msg}"));
+        return FetchError::auth(format!("Z.ai: {safe_msg}"));
     }
-    let lower = msg.to_lowercase();
-    if msg.contains("不存在coding plan") || lower.contains("coding plan") {
+    let lower = safe_msg.to_lowercase();
+    if safe_msg.contains("不存在coding plan") || lower.contains("coding plan") {
         return FetchError::other("No active Z.ai Coding Plan subscription");
     }
-    if msg.contains("过期") || lower.contains("expired") {
+    if safe_msg.contains("过期") || lower.contains("expired") {
         return FetchError::auth("Z.ai API key expired");
     }
-    FetchError::other(format!("Z.ai: {msg}"))
+    FetchError::other(format!("Z.ai: {safe_msg}"))
 }
 
-fn parse(v: &Value) -> Result<Snapshot, FetchError> {
+fn parse(v: &Value, secret: &str) -> Result<Snapshot, FetchError> {
     if v.get("success").and_then(Value::as_bool) == Some(false) {
         let msg = v["msg"].as_str().unwrap_or("request failed");
-        return Err(friendly_api_error(util::num(&v["code"]), msg));
+        return Err(friendly_api_error(util::num(&v["code"]), msg, secret));
     }
     let data = &v["data"];
     let mut snap = Snapshot {
@@ -177,7 +161,7 @@ mod tests {
     #[test]
     fn parses_quota() {
         let v: Value = serde_json::from_str(r#"{"code":200,"msg":"ok","success":true,"data":{"level":"pro","limits":[{"unit":3,"type":"TOKENS_LIMIT","percentage":47,"nextResetTime":1795920765000},{"unit":5,"type":"TIME_LIMIT","percentage":38,"currentValue":38,"usage":100,"remaining":62,"nextResetTime":1796470407000},{"unit":6,"type":"TOKENS_LIMIT","percentage":"12","nextResetTime":1796470407000}]}}"#).unwrap();
-        let s = parse(&v).unwrap();
+        let s = parse(&v, "test-key").unwrap();
         assert_eq!(s.plan.as_deref(), Some("pro"));
         assert_eq!(s.window("5h").unwrap().left(), 53.0);
         assert_eq!(s.window("5h").unwrap().resets_at, Some(1795920765));
@@ -210,13 +194,13 @@ mod tests {
     fn reports_api_errors() {
         let v: Value =
             serde_json::from_str(r#"{"code":401,"msg":"token expired","success":false}"#).unwrap();
-        assert!(matches!(parse(&v), Err(e) if e.kind == crate::state::ErrKind::Auth));
+        assert!(matches!(parse(&v, "test-key"), Err(e) if e.kind == crate::state::ErrKind::Auth));
 
         let no_plan: Value = serde_json::from_str(
             r#"{"code":1000,"msg":"当前用户不存在coding plan","success":false}"#,
         )
         .unwrap();
-        let err = parse(&no_plan).unwrap_err();
+        let err = parse(&no_plan, "test-key").unwrap_err();
         assert_eq!(err.kind, crate::state::ErrKind::Other);
         assert_eq!(err.msg, "No active Z.ai Coding Plan subscription");
     }

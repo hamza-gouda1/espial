@@ -178,7 +178,14 @@ fn is_valid_header_name(name: &str) -> bool {
 fn is_forbidden_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te"
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "proxy-authorization"
+            | "content-type"
     )
 }
 
@@ -206,11 +213,9 @@ pub fn fetch(account_id: &str, cfg: &CustomConfig) -> Result<Snapshot, FetchErro
     fetch_with_secret(cfg, secret.as_deref())
 }
 
-pub(crate) fn fetch_with_secret(
-    cfg: &CustomConfig,
-    secret: Option<&str>,
-) -> Result<Snapshot, FetchError> {
-    validate_url(&cfg.url, cfg.allow_http_localhost).map_err(FetchError::other)?;
+/// Validate URL, method, auth header/scheme, and static headers without performing network I/O.
+pub fn validate_config(cfg: &CustomConfig) -> Result<(String, String, String), String> {
+    validate_url(&cfg.url, cfg.allow_http_localhost)?;
     let method = cfg
         .method
         .as_deref()
@@ -218,37 +223,51 @@ pub(crate) fn fetch_with_secret(
         .trim()
         .to_ascii_uppercase();
     if method != "GET" && method != "POST" {
-        return Err(FetchError::other(format!(
+        return Err(format!(
             "unsupported custom HTTP method '{method}' (use GET or POST)"
-        )));
+        ));
     }
 
     let auth_header_name = cfg.auth_header.as_deref().unwrap_or("Authorization").trim();
     if !cfg.no_auth
         && (!is_valid_header_name(auth_header_name) || is_forbidden_header(auth_header_name))
     {
-        return Err(FetchError::other("invalid custom auth_header name"));
+        return Err("invalid custom auth_header name".into());
     }
     let auth_scheme = cfg.auth_scheme.as_deref().unwrap_or("Bearer").trim();
     if !is_valid_header_value(auth_scheme) {
-        return Err(FetchError::other("invalid custom auth_scheme value"));
+        return Err("invalid custom auth_scheme value".into());
     }
 
     for (k, v) in &cfg.headers {
         if !is_valid_header_name(k) || is_forbidden_header(k) {
-            return Err(FetchError::other(format!("invalid custom header '{k}'")));
+            return Err(format!("invalid custom header '{k}'"));
         }
         if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case(auth_header_name) {
-            return Err(FetchError::other(
-                "custom headers cannot override authorization; use GNOME Keyring via auth_header",
-            ));
+            return Err(
+                "custom headers cannot override authorization; use GNOME Keyring via auth_header"
+                    .into(),
+            );
         }
         if !is_valid_header_value(v) {
-            return Err(FetchError::other(format!(
-                "invalid value for custom header '{k}'"
-            )));
+            return Err(format!("invalid value for custom header '{k}'"));
         }
     }
+    Ok((
+        method,
+        auth_header_name.to_string(),
+        auth_scheme.to_string(),
+    ))
+}
+
+pub(crate) fn fetch_with_secret(
+    cfg: &CustomConfig,
+    secret: Option<&str>,
+) -> Result<Snapshot, FetchError> {
+    let (method, auth_header_name, auth_scheme) =
+        validate_config(cfg).map_err(FetchError::other)?;
+    let auth_header_name = auth_header_name.as_str();
+    let auth_scheme = auth_scheme.as_str();
 
     let timeout = cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
     let ag = agent(timeout);

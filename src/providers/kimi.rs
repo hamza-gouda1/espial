@@ -33,10 +33,10 @@ pub fn fetch(id: &str, region: Option<&str>) -> Result<Snapshot, FetchError> {
 pub(crate) fn fetch_at(url: &str, currency: &str, key: &str) -> Result<Snapshot, FetchError> {
     let agent = util::http_no_redirects();
     let v = providers::fetch_json_get(&agent, url, key, "Kimi")?;
-    parse(&v, currency)
+    parse(&v, currency, key)
 }
 
-fn parse(v: &Value, currency: &str) -> Result<Snapshot, FetchError> {
+fn parse(v: &Value, currency: &str, secret: &str) -> Result<Snapshot, FetchError> {
     let ok_status = v.get("status").and_then(Value::as_bool).unwrap_or(true);
     let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
     if !ok_status || code != 0 {
@@ -46,7 +46,10 @@ fn parse(v: &Value, currency: &str) -> Result<Snapshot, FetchError> {
             .and_then(Value::as_str)
             .or_else(|| v.get("message").and_then(Value::as_str))
             .unwrap_or("request failed");
-        return Err(FetchError::other(format!("Kimi: {msg}")));
+        return Err(FetchError::other(providers::redact_secret(
+            &format!("Kimi: {msg}"),
+            secret,
+        )));
     }
 
     let data = v
@@ -102,7 +105,7 @@ mod tests {
         .unwrap();
         let (url_g, cur_g) = endpoint_for_region(None);
         assert_eq!((url_g, cur_g), (GLOBAL_URL, "USD"));
-        let sg = parse(&v, cur_g).unwrap();
+        let sg = parse(&v, cur_g, "test-key").unwrap();
         assert_eq!(sg.balance.as_ref().unwrap().formatted(), "$49.59 left");
         assert_eq!(sg.blocked, None);
         assert!(sg.perks[0]
@@ -113,7 +116,7 @@ mod tests {
 
         let (url_cn, cur_cn) = endpoint_for_region(Some("cn"));
         assert_eq!((url_cn, cur_cn), (CN_URL, "CNY"));
-        let sc = parse(&v, cur_cn).unwrap();
+        let sc = parse(&v, cur_cn, "test-key").unwrap();
         assert_eq!(sc.balance.as_ref().unwrap().formatted(), "¥49.59 left");
     }
 
@@ -123,17 +126,20 @@ mod tests {
             r#"{"code":0,"status":true,"data":{"available_balance":0,"voucher_balance":0,"cash_balance":0}}"#,
         )
         .unwrap();
-        let s = parse(&empty, "USD").unwrap();
+        let s = parse(&empty, "USD", "test-key").unwrap();
         assert_eq!(s.blocked.as_deref(), Some("insufficient balance"));
         assert_eq!(s.perks[0].usable, Some(false));
 
         let err: Value =
-            serde_json::from_str(r#"{"code":400,"status":false,"message":"bad request"}"#).unwrap();
-        assert!(parse(&err, "USD").is_err());
+            serde_json::from_str(r#"{"code":400,"status":false,"message":"bad key secret123"}"#)
+                .unwrap();
+        let ferr = parse(&err, "USD", "secret123").unwrap_err();
+        assert!(!ferr.msg.contains("secret123"));
+        assert!(ferr.msg.contains("[redacted]"));
 
         let nan: Value =
             serde_json::from_str(r#"{"code":0,"status":true,"data":{"available_balance":"NaN"}}"#)
                 .unwrap();
-        assert!(parse(&nan, "USD").is_err());
+        assert!(parse(&nan, "USD", "test-key").is_err());
     }
 }
