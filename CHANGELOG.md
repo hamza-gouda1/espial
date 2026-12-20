@@ -2,6 +2,23 @@
 
 All notable changes to **Espial** are documented in this file.
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **Table-Driven Provider Registry (`src/providers/`)**: Moved provider adapters into `src/providers/` behind a central `REGISTRY` (`ProviderSpec`, `AuthKind`) eliminating scattered provider matches across CLI, polling, display, and MCP modules while keeping existing `config.json` and `state.json` files backward-compatible.
+- **OpenRouter Adapter (`openrouter`)**: Tracks per-key limits, reset intervals, and daily/weekly/monthly spend via `GET https://openrouter.ai/api/v1/key`, plus best-effort account-wide USD balance via `GET https://openrouter.ai/api/v1/credits` when a management key is supplied.
+- **DeepSeek Adapter (`deepseek`)**: Tracks multi-currency prepaid string balances (`USD`, `CNY`, etc.) and granted/topped-up breakdowns via `GET https://api.deepseek.com/user/balance`.
+- **Kimi / Moonshot Adapter (`kimi`)**: Tracks Open Platform prepaid balances via `GET https://api.moonshot.ai/v1/users/me/balance` (`USD` default) or `api.moonshot.cn` (`CNY` with `--region cn`).
+- **Declarative Custom HTTP Provider (`custom`)**: Configurable HTTPS endpoint (or explicit opt-in `http://127.0.0.1` / `localhost` / `[::1]`) supporting `GET`/`POST`, optional GNOME Keyring auth header/scheme, static headers, dot/index JSON extractors, zero redirects, bounded timeout (`15s` default, `30s` max), and `1 MiB` response cap.
+- **Monetary Balance Support & `espial recommend`**: Added optional `Balance` model on `Snapshot`, `$X.XX left` balance rendering across CLI table/JSON/history/alerts, and `espial recommend [--provider <id>] [--json]`.
+- **Dynamic Extension & MCP Parity**: Updated `logic.js`, `extension.js`, and `prefs.js` to resolve provider metadata dynamically from CLI JSON (`providers`) and render balance-only and single-budget providers cleanly without background timer polling. Updated all four read-only MCP tools to accept all eight provider ids and emit optional `balance` payloads.
+- **Provider Documentation & Tests**: Added `docs/PROVIDERS.md` documenting all eight supported providers and six evaluated/excluded services, 26 deterministic local-TCP mock-HTTP tests (`src/providers/tests_http.rs`), and expanded CLI, MCP stdio, and extension unit tests.
+
+### Security & Hardening
+- **Crate-Level `#![forbid(unsafe_code)]`**: Enabled in `src/main.rs` alongside zero `unsafe` blocks and unchanged direct dependencies (`serde`, `serde_json`, `ureq`).
+- **Redirect & Secret-Redaction Hardening**: Switched key-authenticated adapters (`zai`, `openrouter`, `deepseek`, `kimi`, `custom`) to `max_redirects(0)` with `1 MiB` body caps and exact secret scrubbing on error paths (including Kimi and Z.ai JSON error envelopes); expanded `custom` header validation (`proxy-authorization`, `content-type`) and `espial doctor` validation (`custom::validate_config`).
+- **Expanded MCP Secret Redaction**: Added `ghs_`, `ghu_`, `github_pat_`, and `xai-` token prefix scrubbing.
+
 ## [0.3.1] - 2026-12-07
 
 ### Fixed
