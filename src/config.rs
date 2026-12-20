@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The account list: `~/.config/espial/config.json`.
 
+use crate::providers::custom::CustomConfig;
 pub use crate::providers::Provider;
 use crate::util;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,9 @@ pub struct Account {
     /// Optional region override for multi-region API providers (e.g. Kimi: "global" or "cn").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// Declarative HTTP configuration for `Provider::Custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomConfig>,
 }
 
 impl Account {
@@ -151,6 +155,7 @@ impl Config {
                             email: None,
                             hidden: false,
                             region: None,
+                            custom: None,
                         },
                     );
                 }
@@ -170,6 +175,7 @@ impl Config {
                         email: None,
                         hidden: false,
                         region: None,
+                        custom: None,
                     });
                 }
             }
@@ -237,6 +243,7 @@ impl Config {
             email: Some(email),
             hidden: false,
             region: None,
+            custom: None,
         });
         Some(id)
     }
@@ -340,7 +347,8 @@ mod tests {
         assert_eq!(u("5"), Some((Provider::Openrouter, None)));
         assert_eq!(u("6"), Some((Provider::Deepseek, None)));
         assert_eq!(u("7"), Some((Provider::Kimi, None)));
-        assert_eq!(u("8"), None);
+        assert_eq!(u("8"), Some((Provider::Custom, None)));
+        assert_eq!(u("9"), None);
         assert_eq!(u("0"), None);
         assert_eq!(u("agx"), None);
         assert_eq!(u(""), None);
@@ -358,6 +366,7 @@ mod tests {
             email: None,
             hidden: false,
             region: None,
+            custom: None,
         });
         cfg.accounts.push(Account {
             id: "claude-main".into(),
@@ -368,6 +377,7 @@ mod tests {
             email: None,
             hidden: false,
             region: None,
+            custom: None,
         });
 
         let json_default = serde_json::to_string(&cfg.accounts[0]).unwrap();

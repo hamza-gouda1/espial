@@ -360,6 +360,7 @@ mod tests {
             email: email.map(str::to_string),
             hidden: false,
             region: None,
+            custom: None,
         }
     }
 

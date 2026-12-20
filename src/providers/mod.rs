@@ -5,6 +5,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod custom;
 pub mod deepseek;
 pub mod kimi;
 pub mod openrouter;
@@ -27,6 +28,7 @@ pub enum Provider {
     Openrouter,
     Deepseek,
     Kimi,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,8 @@ pub enum AuthKind {
     AppLocal,
     /// API key stored in GNOME Keyring via `secret-tool`.
     Keyring,
+    /// Optional API key stored in GNOME Keyring (for custom endpoints).
+    OptionalKeyring,
 }
 
 pub struct FetchCtx<'a> {
@@ -89,6 +93,13 @@ fn fetch_deepseek(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
 
 fn fetch_kimi(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
     kimi::fetch(&ctx.acc.id, ctx.acc.region.as_deref())
+}
+
+fn fetch_custom(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
+    let cfg = ctx.acc.custom.as_ref().ok_or_else(|| {
+        FetchError::other("custom account is missing 'custom' config in config.json")
+    })?;
+    custom::fetch(&ctx.acc.id, cfg)
 }
 
 fn fetch_antigravity(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
@@ -196,6 +207,19 @@ pub const REGISTRY: &[ProviderSpec] = &[
         key_prompt: Some("Paste the Moonshot / Kimi Open Platform API key"),
         fetch: fetch_kimi,
     },
+    ProviderSpec {
+        provider: Provider::Custom,
+        id: "custom",
+        title: "Custom",
+        tag: "Custom",
+        aliases: &["custom", "http"],
+        auth: AuthKind::OptionalKeyring,
+        busy_interval_secs: 120,
+        can_add_cli: true,
+        login_store_label: "GNOME Keyring (optional)",
+        key_prompt: Some("Paste the API key for this custom endpoint"),
+        fetch: fetch_custom,
+    },
 ];
 
 impl Provider {
@@ -291,7 +315,7 @@ impl Provider {
     }
 
     pub fn uses_keyring(self) -> bool {
-        self.auth() == AuthKind::Keyring
+        matches!(self.auth(), AuthKind::Keyring | AuthKind::OptionalKeyring)
     }
 
     pub fn uses_cli_home(self) -> bool {

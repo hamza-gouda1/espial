@@ -523,6 +523,7 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
                     AuthKind::CliHome => "cli",
                     AuthKind::AppLocal => "app",
                     AuthKind::Keyring => "keyring",
+                    AuthKind::OptionalKeyring => "optional_keyring",
                 },
             })
         })
@@ -665,6 +666,7 @@ mod tests {
             email: None,
             hidden: false,
             region: None,
+            custom: None,
         });
         cfg.accounts.push(Account {
             id: "zai-main".into(),
@@ -675,6 +677,7 @@ mod tests {
             email: None,
             hidden: true,
             region: None,
+            custom: None,
         });
         let mut st = State::default();
         st.accounts.insert(

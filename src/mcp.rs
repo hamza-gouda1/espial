@@ -1730,6 +1730,7 @@ mod tests {
             email: None,
             hidden: false,
             region: None,
+            custom: None,
         });
         cfg.accounts.push(Account {
             id: "codex-b".into(),
@@ -1740,6 +1741,7 @@ mod tests {
             email: None,
             hidden: false,
             region: None,
+            custom: None,
         });
         cfg.accounts.push(Account {
             id: "claude-hidden".into(),
@@ -1750,6 +1752,7 @@ mod tests {
             email: None,
             hidden: true,
             region: None,
+            custom: None,
         });
 
         let mut st = State::default();
