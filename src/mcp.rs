@@ -965,6 +965,7 @@ fn sanitize_account_view(v: &AccountView<'_>, now: i64) -> Value {
         })
         .unwrap_or_default();
 
+    let balance = snap.and_then(|s| s.balance.as_ref()).map(sanitize_balance);
     let updated_at = v.st.and_then(|s| s.last_ok_at);
     let clean_id = sanitize_text(&v.acc.id, 64);
     json!({
@@ -979,12 +980,23 @@ fn sanitize_account_view(v: &AccountView<'_>, now: i64) -> Value {
         "plan": snap.and_then(|s| s.plan.as_deref()).map(|p| sanitize_text(p, 40)),
         "blocked": snap.and_then(|s| s.blocked.as_deref()).map(|b| sanitize_text(b, 160)),
         "headroom_pct": snap.and_then(Snapshot::headroom),
+        "balance": balance,
         "windows": windows,
         "perks": perks,
         "updated_at": updated_at,
         "age_secs": updated_at.map(|t| (now - t).max(0)),
         "offline_reason": v.st.and_then(|s| s.offline.as_deref()).map(|o| sanitize_text(o, 160)),
         "error": v.st.and_then(|s| s.error.as_deref()).map(sanitize_error),
+    })
+}
+
+fn sanitize_balance(b: &crate::state::Balance) -> Value {
+    let finite_opt = |x: Option<f64>| x.filter(|v| v.is_finite());
+    json!({
+        "remaining": if b.remaining.is_finite() { b.remaining } else { 0.0 },
+        "currency": sanitize_text(&b.currency, 8),
+        "limit": finite_opt(b.limit),
+        "used": finite_opt(b.used),
     })
 }
 
@@ -1000,7 +1012,8 @@ fn build_recommend_payload(
 
     struct Candidate<'a> {
         view: &'a AccountView<'a>,
-        headroom: f64,
+        headroom: Option<f64>,
+        balance: Option<&'a crate::state::Balance>,
         usable_resets: i64,
     }
 
@@ -1011,7 +1024,13 @@ fn build_recommend_payload(
         .filter(|v| include_offline || !v.offline)
         .filter_map(|v| {
             let snap = v.snap.as_ref()?;
-            let headroom = snap.headroom()?;
+            let headroom = snap.headroom();
+            let balance = snap.balance.as_ref();
+            if headroom.is_none()
+                && balance.is_none_or(|b| !b.remaining.is_finite() || b.remaining <= 0.0)
+            {
+                return None;
+            }
             let usable_resets: i64 = snap
                 .perks
                 .iter()
@@ -1021,27 +1040,40 @@ fn build_recommend_payload(
             Some(Candidate {
                 view: v,
                 headroom,
+                balance,
                 usable_resets,
             })
         })
         .collect();
 
-    all_usable.sort_by(|a, b| {
-        b.headroom
-            .total_cmp(&a.headroom)
+    all_usable.sort_by(|a, b| match (a.headroom, b.headroom) {
+        (Some(ha), Some(hb)) => hb
+            .total_cmp(&ha)
             .then_with(|| (!b.view.offline).cmp(&(!a.view.offline)))
             .then_with(|| b.usable_resets.cmp(&a.usable_resets))
             .then_with(|| b.view.in_app.cmp(&a.view.in_app))
-            .then_with(|| a.view.acc.id.cmp(&b.view.acc.id))
+            .then_with(|| a.view.acc.id.cmp(&b.view.acc.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => {
+            let ra = a.balance.map(|x| x.remaining).unwrap_or(0.0);
+            let rb = b.balance.map(|x| x.remaining).unwrap_or(0.0);
+            rb.total_cmp(&ra)
+                .then_with(|| (!b.view.offline).cmp(&(!a.view.offline)))
+                .then_with(|| a.view.acc.id.cmp(&b.view.acc.id))
+        }
     });
 
     let qualified: Vec<&Candidate<'_>> = all_usable
         .iter()
-        .filter(|c| c.headroom >= min_headroom_pct)
+        .filter(|c| c.headroom.is_none_or(|h| h >= min_headroom_pct))
         .collect();
 
     let recommended_cand = qualified.first().copied();
     let switch_suggested = recommended_cand.is_some_and(|best| {
+        let Some(best_h) = best.headroom else {
+            return false;
+        };
         let same_provider_in_app = views
             .iter()
             .find(|v| v.acc.provider == best.view.acc.provider && v.in_app);
@@ -1053,7 +1085,7 @@ fn build_recommend_payload(
                     .and_then(Snapshot::headroom)
                     .filter(|_| cur.usable)
                     .unwrap_or(0.0);
-                best.headroom >= cur_headroom + 10.0
+                best_h >= cur_headroom + 10.0
             }
             _ => false,
         }
@@ -1065,6 +1097,7 @@ fn build_recommend_payload(
             "provider": c.view.acc.provider.name(),
             "label": sanitize_text(&c.view.acc.label, 80),
             "headroom_pct": c.headroom,
+            "balance": c.balance.map(sanitize_balance),
             "in_app": c.view.in_app,
             "offline": c.view.offline,
             "usable_resets": c.usable_resets,
@@ -1142,6 +1175,17 @@ fn build_alerts_payload(
                         "provider": provider,
                         "label": label,
                         "message": format!("low headroom ({h:.0}% remaining)"),
+                    }));
+                }
+            } else if let Some(b) = &snap.balance {
+                if !b.remaining.is_finite() || b.remaining <= 0.0 {
+                    alerts.push(json!({
+                        "severity": "critical",
+                        "kind": "exhausted",
+                        "account_id": clean_id,
+                        "provider": provider,
+                        "label": label,
+                        "message": "balance exhausted (0.00 remaining)",
                     }));
                 }
             }
@@ -1304,14 +1348,28 @@ fn build_history_payload(
         if recent_events.len() == limit {
             recent_events.pop_front();
         }
-        recent_events.push_back(json!({
+        let balance_json = v.get("balance").and_then(|b| {
+            let rem = b.get("remaining")?.as_f64().filter(|x| x.is_finite())?;
+            let cur = b.get("currency").and_then(Value::as_str).unwrap_or("USD");
+            Some(json!({
+                "remaining": rem,
+                "currency": sanitize_text(cur, 8),
+                "limit": b.get("limit").and_then(Value::as_f64).filter(|x| x.is_finite()),
+                "used": b.get("used").and_then(Value::as_f64).filter(|x| x.is_finite()),
+            }))
+        });
+        let mut ev = json!({
             "ts": ts,
             "id": id,
             "provider": acc_provider.map(Provider::name),
             "plan": v.get("plan").and_then(Value::as_str).map(|p| sanitize_text(p, 40)),
             "blocked": v.get("blocked").and_then(Value::as_str).map(|b| sanitize_text(b, 160)),
             "windows": windows,
-        }));
+        });
+        if let Some(b) = balance_json {
+            ev["balance"] = b;
+        }
+        recent_events.push_back(ev);
     }
 
     let summaries: Vec<Value> = series
@@ -1634,7 +1692,13 @@ fn sanitize_token(tok: &str) -> String {
 
 fn sanitize_atom(atom: &str) -> String {
     let lower = atom.to_ascii_lowercase();
-    if (lower.starts_with("sk-") || lower.starts_with("ghp_") || lower.starts_with("gho_"))
+    if (lower.starts_with("sk-")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("xai-"))
         && atom.len() > 8
     {
         return "[redacted]".into();
