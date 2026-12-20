@@ -5,6 +5,7 @@
 use crate::config::{Config, Provider};
 use crate::display::{self, AccountView};
 use crate::poll::{self, PollOptions};
+use crate::providers;
 use crate::state::{PerkKind, Snapshot, State};
 use crate::util;
 use serde_json::{json, Map, Value};
@@ -740,17 +741,23 @@ fn tool_definitions(allow_live: bool) -> Value {
         "idempotentHint": !allow_live,
         "openWorldHint": allow_live
     });
+    let provider_ids = Provider::all_ids();
+    let provider_titles: Vec<&str> = providers::REGISTRY.iter().map(|s| s.title).collect();
+    let provider_desc = match provider_titles.as_slice() {
+        [head @ .., last] if !head.is_empty() => format!("{}, and {last}", head.join(", ")),
+        _ => provider_titles.join(", "),
+    };
     json!([
         {
             "name": "get_quota",
-            "description": "Read cached AI subscription quota snapshots across Codex, Antigravity, Claude, and Z.ai accounts (with refill projection and perks). Cache-only unless server started with --allow-live.",
+            "description": format!("Read cached AI subscription quota snapshots across {provider_desc} accounts (with refill projection and perks). Cache-only unless server started with --allow-live."),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["codex", "antigravity", "claude", "zai"],
+                        "enum": provider_ids,
                         "description": "Filter by provider"
                     },
                     "account_id": {
@@ -779,7 +786,7 @@ fn tool_definitions(allow_live: bool) -> Value {
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["codex", "antigravity", "claude", "zai"],
+                        "enum": provider_ids,
                         "description": "Limit recommendation to one provider"
                     },
                     "min_headroom_pct": {
@@ -837,7 +844,7 @@ fn tool_definitions(allow_live: bool) -> Value {
                     },
                     "provider": {
                         "type": "string",
-                        "enum": ["codex", "antigravity", "claude", "zai"],
+                        "enum": provider_ids,
                         "description": "Filter by provider"
                     },
                     "hours": {
@@ -1386,15 +1393,12 @@ fn is_valid_account_id(s: &str) -> bool {
 fn opt_provider(args: &Map<String, Value>, key: &str) -> Result<Option<Provider>, InvalidParam> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => match s.as_str() {
-            "codex" => Ok(Some(Provider::Codex)),
-            "antigravity" => Ok(Some(Provider::Antigravity)),
-            "claude" => Ok(Some(Provider::Claude)),
-            "zai" => Ok(Some(Provider::Zai)),
-            _ => Err(InvalidParam(format!(
-                "invalid {key}: expected codex, antigravity, claude, or zai"
-            ))),
-        },
+        Some(Value::String(s)) => Provider::parse_id(s).map(Some).ok_or_else(|| {
+            InvalidParam(format!(
+                "invalid {key}: expected {}",
+                providers::format_id_list("or")
+            ))
+        }),
         _ => Err(InvalidParam(format!("{key} must be a string"))),
     }
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Z.ai GLM Coding Plan quota. The API key lives in GNOME Keyring (via `secret-tool`).
 
-use crate::keyring;
+use crate::providers;
 use crate::state::{FetchError, Perk, PerkKind, Snapshot, Window};
 use crate::util;
 use serde_json::Value;
@@ -10,18 +10,8 @@ use serde_json::Value;
 const QUOTA_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
 const RESETS_URL: &str = "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL";
 
-/// Ask for the key on the terminal (hidden input) and save it in the keyring.
-pub fn store_key(id: &str, label: &str) -> Result<(), String> {
-    println!(
-        "Paste the Z.ai Coding Plan API key for '{label}' and press Enter (input stays hidden)."
-    );
-    keyring::store_prompt(id, &format!("espial: {label}"))
-}
-
 fn key(id: &str) -> Result<String, FetchError> {
-    keyring::lookup(id)
-        .map_err(FetchError::other)?
-        .ok_or_else(|| FetchError::auth("no API key saved (or the keyring is locked)"))
+    providers::lookup_keyring_secret(id)
 }
 
 /// Reset packs (free 5-hour / weekly resets). Best effort: any failure just means none shown.

@@ -3,17 +3,11 @@
 //! Terminal table, account list and JSON output (the JSON feeds the top-bar GUI).
 
 use crate::config::{Account, Config, Provider};
+use crate::providers::{AuthKind, REGISTRY};
 use crate::state::{AccountState, Perk, PerkKind, Snapshot, State, Window};
 use crate::util;
 use serde_json::{json, Value};
 use std::io::IsTerminal;
-
-const PROVIDERS: [Provider; 4] = [
-    Provider::Codex,
-    Provider::Antigravity,
-    Provider::Claude,
-    Provider::Zai,
-];
 
 pub struct AccountView<'a> {
     pub acc: &'a Account,
@@ -140,7 +134,7 @@ fn all_rows_at<'a>(cfg: &'a Config, st: &'a State, now: i64) -> Vec<Row<'a>> {
             })
         })
         .collect();
-    out.sort_by_key(|r| PROVIDERS.iter().position(|p| *p == r.acc.provider));
+    out.sort_by_key(|r| r.acc.provider.display_rank());
     out
 }
 
@@ -434,7 +428,7 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
 
     // Where to work next: only when another account has clearly more room than the one in use.
     let mut tips = Vec::new();
-    for prov in PROVIDERS {
+    for prov in Provider::all() {
         let seen: Vec<(&Row, f64)> = rows
             .iter()
             .filter(|r| r.acc.provider == prov && r.usable())
@@ -518,9 +512,25 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
             })
         })
         .collect();
+    let providers_meta: Vec<Value> = REGISTRY
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "title": s.title,
+                "tag": s.tag,
+                "auth": match s.auth {
+                    AuthKind::CliHome => "cli",
+                    AuthKind::AppLocal => "app",
+                    AuthKind::Keyring => "keyring",
+                },
+            })
+        })
+        .collect();
     json!({
         "generated_at": now,
         "hidden_count": hidden_count(cfg, st),
+        "providers": providers_meta,
         "config": {
             "interval_secs": cfg.interval_secs,
             "antigravity_pools": cfg.antigravity_pools,
@@ -578,20 +588,21 @@ pub fn print_list(cfg: &Config, st: &State) {
         } else {
             pad("shown", 6)
         };
-        let place = match (a.provider, a.shared) {
-            (Provider::Antigravity, _) if a.email.is_some() => {
-                "remembered from the Antigravity app".to_string()
-            }
-            (Provider::Antigravity, true) => {
-                "the account open in the Antigravity app (read while it runs)".to_string()
-            }
-            (_, true) => format!(
+        let place = if a.provider.auth() == AuthKind::AppLocal && a.email.is_some() {
+            "remembered from the Antigravity app".to_string()
+        } else if a.provider.auth() == AuthKind::AppLocal && a.shared {
+            "the account open in the Antigravity app (read while it runs)".to_string()
+        } else if a.shared {
+            format!(
                 "{} (the app's own login, read only)",
                 a.home.as_deref().unwrap_or("?")
-            ),
-            (Provider::Zai, _) => "GNOME Keyring".to_string(),
-            (Provider::Antigravity, _) => "GNOME Keyring (Google sign-in)".to_string(),
-            _ => a.home.clone().unwrap_or_else(|| "?".into()),
+            )
+        } else if a.provider.uses_keyring() {
+            a.provider.spec().login_store_label.to_string()
+        } else if a.provider.auth() == AuthKind::AppLocal {
+            "GNOME Keyring (Google sign-in)".to_string()
+        } else {
+            a.home.clone().unwrap_or_else(|| "?".into())
         };
         println!(
             "{}  {}  {}  {}  {}  {}",

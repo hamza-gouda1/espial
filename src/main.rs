@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! espial: live quota monitor for every AI subscription account at once.
 
-mod antigravity;
-mod claude;
-mod codex;
 mod config;
 mod display;
 mod keyring;
 mod mcp;
 mod poll;
+mod providers;
 mod state;
 mod util;
-mod zai;
 
 use config::{Account, Config, Provider};
+use providers::{antigravity, claude, codex, AuthKind, REGISTRY};
 use serde_json::{json, Value};
 use state::State;
 use std::io::{IsTerminal, Write};
@@ -283,7 +281,7 @@ fn run_interactive(mut cmd: Command, what: &str) -> Result<(), String> {
 
 /// Sign an account in, into its own folder (Codex/Claude) or the keyring (Z.ai).
 fn sign_in(cfg: &Config, acc: &Account, device: bool) -> Result<(), String> {
-    if acc.provider == Provider::Antigravity {
+    if !acc.provider.spec().can_add_cli {
         return Err(ANTIGRAVITY_HOW.into());
     }
     if acc.shared {
@@ -295,39 +293,41 @@ fn sign_in(cfg: &Config, acc: &Account, device: bool) -> Result<(), String> {
             acc.provider.name()
         ));
     }
-    match acc.provider {
-        Provider::Zai => zai::store_key(&acc.id, &acc.label),
-        Provider::Antigravity => Err(ANTIGRAVITY_HOW.into()),
-        Provider::Codex | Provider::Claude => {
-            let home = acc.home_path().ok_or("this account has no login folder")?;
-            util::mkdir_private(&home).map_err(|e| format!("{}: {e}", util::tilde(&home)))?;
-            if acc.provider == Provider::Codex {
-                println!(
-                    "Opening the official Codex sign-in for '{}'.\n\
-                     Sign in with the ChatGPT account you want to see here.\n",
-                    acc.label
-                );
-                run_interactive(
-                    codex::login_command(&codex::bin(cfg), &home, device),
-                    "codex login",
-                )
-            } else {
-                println!(
-                    "Opening the official Claude sign-in for '{}'.\n\
-                     Sign in with the Claude account you want to see here.\n",
-                    acc.label
-                );
-                run_interactive(
-                    claude::login_command(&claude::bin(cfg), &home),
-                    "claude auth login",
-                )?;
-                if claude::has_login(&home) {
-                    Ok(())
-                } else {
-                    Err("the sign-in finished, but no login was saved in the account folder".into())
-                }
-            }
+    if acc.provider.uses_keyring() {
+        return providers::store_keyring_secret(acc.provider, &acc.id, &acc.label);
+    }
+    let home = acc.home_path().ok_or("this account has no login folder")?;
+    util::mkdir_private(&home).map_err(|e| format!("{}: {e}", util::tilde(&home)))?;
+    if acc.provider == Provider::Codex {
+        println!(
+            "Opening the official Codex sign-in for '{}'.\n\
+             Sign in with the ChatGPT account you want to see here.\n",
+            acc.label
+        );
+        run_interactive(
+            codex::login_command(&codex::bin(cfg), &home, device),
+            "codex login",
+        )
+    } else if acc.provider == Provider::Claude {
+        println!(
+            "Opening the official Claude sign-in for '{}'.\n\
+             Sign in with the Claude account you want to see here.\n",
+            acc.label
+        );
+        run_interactive(
+            claude::login_command(&claude::bin(cfg), &home),
+            "claude auth login",
+        )?;
+        if claude::has_login(&home) {
+            Ok(())
+        } else {
+            Err("the sign-in finished, but no login was saved in the account folder".into())
         }
+    } else {
+        Err(format!(
+            "interactive login is not supported for '{}'",
+            acc.provider.name()
+        ))
     }
 }
 
@@ -401,21 +401,21 @@ fn prompt(question: &str) -> Result<String, String> {
 
 /// Ask which service until the answer makes sense.
 fn ask_service() -> Result<(Provider, Option<String>), String> {
-    let list: Vec<String> = Provider::ALL
+    let list: Vec<String> = REGISTRY
         .iter()
         .enumerate()
-        .map(|(i, p)| format!("{}) {}", i + 1, p.title()))
+        .map(|(i, sp)| format!("{}) {}", i + 1, sp.title))
         .collect();
     println!("  {}\n", list.join("   "));
+    let count = REGISTRY.len();
+    let names = providers::format_id_list("or");
     loop {
         let answer = prompt("Which service? Type its number or name: ")?;
         if let Some(found) = Provider::understand(&answer) {
             return Ok(found);
         }
         if !answer.is_empty() {
-            println!(
-                "  '{answer}' isn't one of them. Type 1-4, or codex, antigravity, claude or zai."
-            );
+            println!("  '{answer}' isn't one of them. Type 1-{count}, or {names}.");
         }
     }
 }
@@ -471,41 +471,46 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
     let tty = std::io::stdin().is_terminal();
     let guided = tty && a.pos.len() < 2;
     let cfg = Config::load()?;
-    let unknown =
-        |p: &str| format!("unknown service '{p}' (use codex, antigravity, claude or zai)");
-    let antigravity_stop = |p: Provider| -> Result<(), String> {
-        if p == Provider::Antigravity {
+    let unknown = |p: &str| {
+        format!(
+            "unknown service '{p}' (use {})",
+            providers::format_id_list("or")
+        )
+    };
+    let cli_add_guard = |p: Provider| -> Result<(), String> {
+        if !p.spec().can_add_cli {
             Err(ANTIGRAVITY_HOW.into())
         } else {
             Ok(())
         }
     };
-    let (provider, name) =
-        match a.pos.as_slice() {
-            [p, n] => {
-                let prov = Provider::parse(p).ok_or_else(|| unknown(p))?;
-                antigravity_stop(prov)?;
-                (prov, sanitize(n)?)
+    let (provider, name) = match a.pos.as_slice() {
+        [p, n] => {
+            let prov = Provider::parse(p).ok_or_else(|| unknown(p))?;
+            cli_add_guard(prov)?;
+            (prov, sanitize(n)?)
+        }
+        [p] if tty => {
+            let (prov, n) = Provider::understand(p).ok_or_else(|| unknown(p))?;
+            cli_add_guard(prov)?;
+            (prov, ask_name(&cfg, prov, n)?)
+        }
+        [] if tty => {
+            println!("Add an account to espial\n");
+            let (prov, n) = ask_service()?;
+            cli_add_guard(prov)?;
+            if let Some(n) = &n {
+                println!("  → {}, account name '{n}'", prov.title());
             }
-            [p] if tty => {
-                let (prov, n) = Provider::understand(p).ok_or_else(|| unknown(p))?;
-                antigravity_stop(prov)?;
-                (prov, ask_name(&cfg, prov, n)?)
-            }
-            [] if tty => {
-                println!("Add an account to espial\n");
-                let (prov, n) = ask_service()?;
-                antigravity_stop(prov)?;
-                if let Some(n) = &n {
-                    println!("  → {}, account name '{n}'", prov.title());
-                }
-                (prov, ask_name(&cfg, prov, n)?)
-            }
-            _ => return Err(
-                "usage: espial add <codex|antigravity|claude|zai> <name> [--label \"Shown name\"]"
-                    .into(),
-            ),
-        };
+            (prov, ask_name(&cfg, prov, n)?)
+        }
+        _ => {
+            return Err(format!(
+                "usage: espial add <{}> <name> [--label \"Shown name\"]",
+                Provider::all_ids().join("|")
+            ))
+        }
+    };
     let clean_name = strip_provider_prefix(provider, &name);
     let id = format!("{}-{clean_name}", provider.name());
     if cfg.find(&id).is_some() {
@@ -513,9 +518,10 @@ fn cmd_add(rest: &[String]) -> Result<(), String> {
             "'{id}' already exists. To sign it in again: espial login {id}"
         ));
     }
-    let home = match provider {
-        Provider::Zai => None,
-        _ => Some(util::tilde(&util::data_dir().join("accounts").join(&id))),
+    let home = if provider.uses_cli_home() {
+        Some(util::tilde(&util::data_dir().join("accounts").join(&id)))
+    } else {
+        None
     };
     let default_label = format!("{} {clean_name}", provider.title());
     let label = match a.value("--label") {
@@ -713,29 +719,28 @@ fn cmd_remove(rest: &[String]) -> Result<(), String> {
         cfg.save()?;
         Ok(acc)
     })?;
-    match (acc.provider, acc.shared) {
-        (Provider::Zai, _) => {
-            keyring::clear(&acc.id);
-            println!("Removed '{}' and its saved API key.", acc.label);
-        }
-        (Provider::Antigravity, _) if acc.email.is_some() => {
-            // Also drops a Google sign-in saved by an older espial, if there is one.
-            keyring::clear(&acc.id);
-            println!(
-                "Removed '{}'. espial won't remember it again, even when the app shows it.",
-                acc.label
-            );
-        }
-        (_, true) => println!(
+    if acc.provider.uses_keyring() {
+        keyring::clear(&acc.id);
+        println!("Removed '{}' and its saved API key.", acc.label);
+    } else if acc.provider.auth() == AuthKind::AppLocal && acc.email.is_some() {
+        // Also drops a Google sign-in saved by an older espial, if there is one.
+        keyring::clear(&acc.id);
+        println!(
+            "Removed '{}'. espial won't remember it again, even when the app shows it.",
+            acc.label
+        );
+    } else if acc.shared {
+        println!(
             "Removed '{}' from the list. The {} app's own login is untouched.",
             acc.label,
             acc.provider.title()
-        ),
-        _ => println!(
+        );
+    } else {
+        println!(
             "Removed '{}'. Its login is still in {}; delete that folder to discard it.",
             acc.label,
             acc.home.as_deref().unwrap_or("?")
-        ),
+        );
     }
     Ok(())
 }
@@ -944,20 +949,25 @@ fn collect_doctor_checks() -> (bool, Vec<Value>) {
         },
     );
 
+    let has_keyring_prov = cfg.as_ref().is_some_and(|c| {
+        c.accounts
+            .iter()
+            .any(|a| !a.hidden && a.provider.uses_keyring())
+    });
     let secret_ok = util::which("secret-tool").is_some();
     push(
         "keyring",
         if secret_ok {
             "pass"
-        } else if has_prov(Provider::Zai) {
+        } else if has_keyring_prov {
             "fail"
         } else {
             "warn"
         },
         if secret_ok {
-            "secret-tool available for Z.ai keys".into()
+            "secret-tool available for API keys".into()
         } else {
-            "secret-tool not found (needed for Z.ai API keys)".into()
+            "secret-tool not found (needed for keyring-stored API keys)".into()
         },
     );
 

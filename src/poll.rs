@@ -3,10 +3,11 @@
 //! Check every account in parallel and record the results.
 
 use crate::config::{Account, Config, Provider};
+use crate::providers::{self, antigravity};
 #[cfg(test)]
 use crate::state::Window;
 use crate::state::{AccountState, ErrKind, FetchError, Snapshot, State};
-use crate::{antigravity, claude, codex, util, zai};
+use crate::util;
 use serde_json::json;
 use std::fs::{OpenOptions, Permissions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -39,11 +40,7 @@ pub fn interval(a: &Account, s: Option<&AccountState>, base: i64, now: i64) -> i
     if !busy {
         return base;
     }
-    let fast = match a.provider {
-        Provider::Antigravity => 60, // the app's local server
-        Provider::Codex => 90,       // the official CLI, on this machine
-        Provider::Claude | Provider::Zai => 120,
-    };
+    let fast = a.provider.busy_interval_secs();
     fast.min(base)
 }
 
@@ -54,24 +51,7 @@ pub fn fetch(
     a: &Account,
     app: Option<&Result<Snapshot, FetchError>>,
 ) -> Result<Snapshot, FetchError> {
-    let home = || {
-        a.home_path()
-            .ok_or_else(|| FetchError::other("no login folder set"))
-    };
-    match a.provider {
-        Provider::Codex => codex::fetch(&codex::bin(cfg), &home()?),
-        Provider::Claude => claude::fetch(&home()?, !a.shared),
-        Provider::Zai => zai::fetch(&a.id),
-        Provider::Antigravity => {
-            let app = app.ok_or_else(|| FetchError::offline("Antigravity app is closed"))?;
-            match (a.email.as_deref(), app) {
-                (None, r) => r.clone(),
-                (Some(_), Err(e)) => Err(e.clone()),
-                (Some(email), Ok(s)) if s.account_key.as_deref() == Some(email) => Ok(s.clone()),
-                (Some(_), Ok(_)) => Err(FetchError::offline("not the account open in Antigravity")),
-            }
-        }
-    }
+    providers::fetch(cfg, a, app)
 }
 
 /// Accounts eligible to be checked right now. Hidden accounts are skipped during normal
