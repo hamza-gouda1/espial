@@ -258,7 +258,19 @@ fn really_changed(old: &Snapshot, new: &Snapshot) -> bool {
         v.sort();
         v
     };
-    used(old) != used(new) || old.blocked != new.blocked || old.perks != new.perks
+    let bal = |s: &Snapshot| {
+        s.balance.as_ref().map(|b| {
+            (
+                b.currency.clone(),
+                (b.remaining * 100.0).round() as i64,
+                b.limit.map(|l| (l * 100.0).round() as i64),
+            )
+        })
+    };
+    used(old) != used(new)
+        || bal(old) != bal(new)
+        || old.blocked != new.blocked
+        || old.perks != new.perks
 }
 
 /// The 5-hour and weekly windows have known lengths; the GUI needs them for its forecasts.
@@ -281,8 +293,11 @@ fn append_history(id: &str, ts: i64, snap: &Snapshot) {
         .iter()
         .map(|w| json!({"group": w.group, "name": w.name, "used_pct": w.used_pct, "resets_at": w.resets_at}))
         .collect();
-    let line =
+    let mut line =
         json!({"ts": ts, "id": id, "plan": snap.plan, "blocked": snap.blocked, "windows": windows});
+    if let Some(b) = &snap.balance {
+        line["balance"] = json!(b);
+    }
     let path = util::data_dir().join("history.jsonl");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)

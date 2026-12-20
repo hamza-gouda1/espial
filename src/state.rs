@@ -63,6 +63,38 @@ pub struct Perk {
     pub note: Option<String>,
 }
 
+/// Monetary credit or prepaid balance reported by a provider.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Balance {
+    pub remaining: f64,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+}
+
+impl Balance {
+    /// Human-readable remaining balance string, e.g. `"$12.50 left"`.
+    pub fn formatted(&self) -> String {
+        let amount = if self.remaining.is_finite() {
+            self.remaining
+        } else {
+            0.0
+        };
+        let sign = if amount < 0.0 { "-" } else { "" };
+        let abs = amount.abs();
+        match self.currency.to_ascii_uppercase().as_str() {
+            "USD" => format!("{sign}${abs:.2} left"),
+            "EUR" => format!("{sign}€{abs:.2} left"),
+            "CNY" | "JPY" => format!("{sign}¥{abs:.2} left"),
+            "GBP" => format!("{sign}£{abs:.2} left"),
+            cur if !cur.is_empty() => format!("{sign}{abs:.2} {cur} left"),
+            _ => format!("{sign}{abs:.2} left"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Snapshot {
     pub plan: Option<String>,
@@ -74,6 +106,9 @@ pub struct Snapshot {
     pub blocked: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub perks: Vec<Perk>,
+    /// Monetary credit or prepaid balance for credit-based providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<Balance>,
 }
 
 impl Snapshot {
@@ -109,15 +144,25 @@ impl Snapshot {
             .reduce(f64::min)
     }
 
-    /// How much room the account has: its main pool, or its roomiest group when it has no main pool.
+    /// How much room the account has: its main pool, its roomiest named group,
+    /// or its tightest non-group window when the provider uses a single budget window.
     pub fn headroom(&self) -> Option<f64> {
         if let Some(main) = self.pool_left(None) {
             return Some(main);
         }
-        self.groups()
+        if let Some(group_best) = self
+            .groups()
             .into_iter()
             .filter_map(|g| self.pool_left(g))
             .reduce(f64::max)
+        {
+            return Some(group_best);
+        }
+        self.windows
+            .iter()
+            .filter(|w| w.group.is_none())
+            .map(Window::left)
+            .reduce(f64::min)
     }
 }
 
@@ -270,6 +315,42 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(s.headroom(), Some(80.0));
+    }
+
+    #[test]
+    fn balance_formatting_and_budget_headroom_fallback() {
+        let usd = Balance {
+            remaining: 12.5,
+            currency: "USD".into(),
+            limit: Some(50.0),
+            used: Some(37.5),
+        };
+        assert_eq!(usd.formatted(), "$12.50 left");
+        let neg_cny = Balance {
+            remaining: -3.25,
+            currency: "CNY".into(),
+            limit: None,
+            used: None,
+        };
+        assert_eq!(neg_cny.formatted(), "-¥3.25 left");
+        let nan_eur = Balance {
+            remaining: f64::NAN,
+            currency: "EUR".into(),
+            limit: None,
+            used: None,
+        };
+        assert_eq!(nan_eur.formatted(), "€0.00 left");
+
+        let s = Snapshot {
+            windows: vec![Window {
+                name: "month".into(),
+                used_pct: 25.0,
+                ..Default::default()
+            }],
+            balance: Some(usd),
+            ..Default::default()
+        };
+        assert_eq!(s.headroom(), Some(75.0));
     }
 
     #[test]

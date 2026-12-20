@@ -5,12 +5,15 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod openrouter;
 pub mod zai;
 
 use crate::config::{Account, Config};
 use crate::keyring;
 use crate::state::{FetchError, Snapshot};
+use crate::util;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -19,6 +22,7 @@ pub enum Provider {
     Antigravity,
     Claude,
     Zai,
+    Openrouter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +73,10 @@ fn fetch_claude(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
 
 fn fetch_zai(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
     zai::fetch(&ctx.acc.id)
+}
+
+fn fetch_openrouter(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
+    openrouter::fetch(&ctx.acc.id)
 }
 
 fn fetch_antigravity(ctx: &FetchCtx<'_>) -> Result<Snapshot, FetchError> {
@@ -136,6 +144,19 @@ pub const REGISTRY: &[ProviderSpec] = &[
         login_store_label: "GNOME Keyring",
         key_prompt: Some("Paste the Z.ai Coding Plan API key"),
         fetch: fetch_zai,
+    },
+    ProviderSpec {
+        provider: Provider::Openrouter,
+        id: "openrouter",
+        title: "OpenRouter",
+        tag: "OR",
+        aliases: &["openrouter", "or"],
+        auth: AuthKind::Keyring,
+        busy_interval_secs: 120,
+        can_add_cli: true,
+        login_store_label: "GNOME Keyring",
+        key_prompt: Some("Paste the OpenRouter API key (or management key for account balance)"),
+        fetch: fetch_openrouter,
     },
 ];
 
@@ -264,12 +285,47 @@ pub fn lookup_keyring_secret(id: &str) -> Result<String, FetchError> {
 }
 
 /// Scrub an exact secret string from an error/status message before returning it.
-#[allow(dead_code)]
 pub fn redact_secret(msg: &str, secret: &str) -> String {
     if secret.is_empty() {
         return msg.to_string();
     }
     msg.replace(secret, "[redacted]")
+}
+
+/// Perform an authenticated JSON GET with redirects disabled and a 1 MiB response cap.
+pub(crate) fn fetch_json_get(
+    agent: &ureq::Agent,
+    url: &str,
+    bearer_key: &str,
+    label: &str,
+) -> Result<Value, FetchError> {
+    let mut resp = agent
+        .get(url)
+        .header("Authorization", &format!("Bearer {bearer_key}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", util::USER_AGENT)
+        .call()
+        .map_err(|e| FetchError::other(redact_secret(&format!("network: {e}"), bearer_key)))?;
+    let status = resp.status().as_u16();
+    match status {
+        200 => util::read_json_bounded(&mut resp, 1024 * 1024).map_err(|e| {
+            FetchError::other(redact_secret(
+                &format!("unexpected {label} reply: {e}"),
+                bearer_key,
+            ))
+        }),
+        300..=399 => Err(FetchError::other(format!(
+            "{label} HTTP {status} redirect refused"
+        ))),
+        401 | 403 => Err(FetchError::auth("API key rejected")),
+        402 => Err(FetchError::other(format!(
+            "{label}: insufficient balance (HTTP 402)"
+        ))),
+        429 => Err(FetchError::rate(format!(
+            "{label} is rate-limiting quota checks, retrying in 15m"
+        ))),
+        code => Err(FetchError::other(format!("{label} HTTP {code}"))),
+    }
 }
 
 /// Build an idiomatic "codex, antigravity, claude, or zai" list from `REGISTRY`.
