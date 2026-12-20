@@ -361,3 +361,339 @@ fn mcp_cache_only_does_not_create_config_file() {
     assert!(!cfg_path.exists());
     assert!(!env.data_home.join("espial/mcp-audit.jsonl").exists());
 }
+
+#[test]
+fn mcp_multi_provider_and_balance_parity() {
+    let env = TempEnv::new("mcp-multi-provider");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let cfg = json!({
+        "interval_secs": 300,
+        "codex_app_offered": true,
+        "antigravity_app_offered": true,
+        "accounts": [
+            {
+                "id": "openrouter-main",
+                "provider": "openrouter",
+                "label": "OpenRouter Main"
+            },
+            {
+                "id": "deepseek-low",
+                "provider": "deepseek",
+                "label": "DeepSeek Low"
+            },
+            {
+                "id": "deepseek-high",
+                "provider": "deepseek",
+                "label": "DeepSeek High"
+            },
+            {
+                "id": "deepseek-empty",
+                "provider": "deepseek",
+                "label": "DeepSeek Empty"
+            },
+            {
+                "id": "kimi-zero",
+                "provider": "kimi",
+                "label": "Kimi Zero"
+            },
+            {
+                "id": "custom-api",
+                "provider": "custom",
+                "label": "Custom API",
+                "custom": {
+                    "url": "https://api.example.com/quota",
+                    "extract": { "balance": "balance" }
+                }
+            }
+        ]
+    });
+    fs::write(
+        env.config_home.join("espial/config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let state = json!({
+        "accounts": {
+            "openrouter-main": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "error": "auth failed sk-or-v1-secretopenrouter123456 xai-secretxai987654 github_pat_secretpat123456789",
+                "last_ok": {
+                    "plan": "credits",
+                    "windows": [
+                        { "name": "limit", "used_pct": 40.0 }
+                    ],
+                    "balance": {
+                        "remaining": 18.0,
+                        "currency": "USD",
+                        "limit": 30.0,
+                        "used": 12.0
+                    }
+                }
+            },
+            "deepseek-low": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "last_ok": {
+                    "windows": [],
+                    "balance": { "remaining": 4.5, "currency": "USD" }
+                }
+            },
+            "deepseek-high": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "last_ok": {
+                    "windows": [],
+                    "balance": { "remaining": 25.0, "currency": "CNY" }
+                }
+            },
+            "deepseek-empty": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "last_ok": {
+                    "windows": [],
+                    "balance": { "remaining": 0.0, "currency": "USD" }
+                }
+            },
+            "kimi-zero": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "last_ok": {
+                    "windows": [],
+                    "balance": { "remaining": 0.0, "currency": "USD" }
+                }
+            },
+            "custom-api": {
+                "last_ok_at": now - 30,
+                "last_attempt_at": now - 30,
+                "last_ok": {
+                    "windows": [],
+                    "balance": { "remaining": 9.75, "currency": "EUR" }
+                }
+            }
+        }
+    });
+    fs::write(
+        env.data_home.join("espial/state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    let history = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "ts": now - 3600,
+            "id": "openrouter-main",
+            "plan": "credits",
+            "windows": [{ "name": "limit", "used_pct": 25.0 }],
+            "balance": { "remaining": 22.5, "currency": "USD", "limit": 30.0, "used": 7.5 }
+        }),
+        json!({
+            "ts": now - 60,
+            "id": "openrouter-main",
+            "plan": "credits",
+            "windows": [{ "name": "limit", "used_pct": 40.0 }],
+            "balance": { "remaining": 18.0, "currency": "USD", "limit": 30.0, "used": 12.0 }
+        }),
+        json!({
+            "ts": now - 60,
+            "id": "deepseek-high",
+            "windows": [],
+            "balance": { "remaining": 25.0, "currency": "CNY" }
+        })
+    );
+    fs::write(env.data_home.join("espial/history.jsonl"), history).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_espial");
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .env("XDG_DATA_HOME", &env.data_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let messages = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "get_quota", "arguments": {} }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_quota", "arguments": { "provider": "deepseek" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "get_quota", "arguments": { "provider": "custom" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "recommend_account", "arguments": { "provider": "deepseek" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "get_alerts", "arguments": {} }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "get_quota_history", "arguments": { "provider": "openrouter" } }
+            }),
+        ];
+        for msg in &messages {
+            writeln!(stdin, "{msg}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "espial mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("sk-or-v1-secretopenrouter123456"));
+    assert!(!stdout.contains("xai-secretxai987654"));
+    assert!(!stdout.contains("github_pat_secretpat123456789"));
+
+    let responses: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 8);
+
+    // tools/list exposes all 8 provider ids.
+    let expected_providers = json!([
+        "codex",
+        "antigravity",
+        "claude",
+        "zai",
+        "openrouter",
+        "deepseek",
+        "kimi",
+        "custom"
+    ]);
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    for tool_name in ["get_quota", "recommend_account", "get_quota_history"] {
+        let tool = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["provider"]["enum"],
+            expected_providers
+        );
+    }
+
+    // get_quota returns all new providers with balance fields and redacted error.
+    let all_accounts = responses[2]["result"]["structuredContent"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(all_accounts.len(), 6);
+    for prov in ["openrouter", "deepseek", "kimi", "custom"] {
+        let acc = all_accounts.iter().find(|a| a["provider"] == prov).unwrap();
+        assert!(acc["balance"]["remaining"].as_f64().is_some());
+        assert!(acc["balance"]["currency"].as_str().is_some());
+    }
+    let or_acc = all_accounts
+        .iter()
+        .find(|a| a["id"] == "openrouter-main")
+        .unwrap();
+    assert_eq!(
+        or_acc["error"],
+        "auth failed [redacted] [redacted] [redacted]"
+    );
+
+    // get_quota provider filters for deepseek and custom.
+    let ds_accounts = responses[3]["result"]["structuredContent"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ds_accounts.len(), 3);
+    assert!(ds_accounts.iter().all(|a| a["provider"] == "deepseek"));
+
+    let custom_accounts = responses[4]["result"]["structuredContent"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(custom_accounts.len(), 1);
+    assert_eq!(custom_accounts[0]["id"], "custom-api");
+    assert_eq!(custom_accounts[0]["balance"]["remaining"], 9.75);
+    assert_eq!(custom_accounts[0]["balance"]["currency"], "EUR");
+
+    // recommend_account ranks funded balance-only accounts and omits exhausted ones.
+    let rec = &responses[5]["result"]["structuredContent"];
+    assert_eq!(rec["recommended"]["id"], "deepseek-high");
+    let candidates = rec["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0]["id"], "deepseek-high");
+    assert_eq!(candidates[1]["id"], "deepseek-low");
+    assert!(!candidates.iter().any(|c| c["id"] == "deepseek-empty"));
+
+    // get_alerts emits exhausted alert for zero-balance kimi account.
+    let alerts = responses[6]["result"]["structuredContent"]["alerts"]
+        .as_array()
+        .unwrap();
+    assert!(alerts.iter().any(|a| {
+        a["account_id"] == "kimi-zero"
+            && a["provider"] == "kimi"
+            && a["kind"] == "exhausted"
+            && a["severity"] == "critical"
+    }));
+
+    // get_quota_history filters by openrouter and preserves balance objects.
+    let hist = &responses[7]["result"]["structuredContent"];
+    assert_eq!(hist["event_count"], 2);
+    let events = hist["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for ev in events {
+        assert_eq!(ev["provider"], "openrouter");
+        assert!(ev["balance"]["remaining"].as_f64().is_some());
+        assert_eq!(ev["balance"]["currency"], "USD");
+    }
+
+    let audit_path = env.data_home.join("espial/mcp-audit.jsonl");
+    let mode = fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let audit_text = fs::read_to_string(&audit_path).unwrap();
+    assert!(!audit_text.contains("sk-or-v1-secretopenrouter123456"));
+    assert!(!audit_text.contains("xai-secretxai987654"));
+    assert!(!audit_text.contains("github_pat_secretpat123456789"));
+}

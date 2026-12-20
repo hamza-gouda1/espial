@@ -18,7 +18,7 @@
 
 > *Espial* — from Chaucer, Shakespeare (*Hamlet*: *"lawful espials"*), and Francis Bacon: quiet, attentive watchkeeping without interfering.
 
-Live quota monitor for every AI subscription account at once — **Codex**, **Antigravity**, **Claude**, and **Z.ai (GLM)** — without signing out of any app. Pairs a single-binary **Rust CLI & systemd daemon** (`espial`) with a theme-adaptive **GNOME Shell top-bar extension** and native **GTK 4 / Libadwaita preferences**.
+Live quota monitor for every AI subscription and API credit account at once — **Codex**, **Antigravity**, **Claude**, **Z.ai (GLM)**, **OpenRouter**, **DeepSeek**, **Kimi (Moonshot)**, and **custom** HTTP endpoints — without signing out of any app. Pairs a single-binary **Rust CLI & systemd daemon** (`espial`) with a theme-adaptive **GNOME Shell top-bar extension** and native **GTK 4 / Libadwaita preferences**.
 
 ```text
 ACCOUNT                     PLAN    5H LEFT         WEEK LEFT       5H RESET  STATUS
@@ -39,14 +39,18 @@ Claude Main                 pro     ████████ 100%   ░░░░
 
 Quota lives on each provider's server and is tied to a login, so every added account gets **its own separate login** owned by `espial`. Your desktop apps and CLIs keep their own logins untouched, so nothing can sign the other out.
 
-| Provider | Sign-in | Quota source |
+| Provider | Sign-in | Quota / balance source |
 |---|---|---|
 | **Codex** | Official `codex login` with isolated `CODEX_HOME` | Official CLI `codex app-server`, `account/rateLimits/read` (the CLI renews its own login) |
 | **Claude** | Official `claude auth login` with isolated `CLAUDE_CONFIG_DIR` | `api.anthropic.com/api/oauth/usage`; `espial` renews OAuth tokens under a file lock |
 | **Z.ai (GLM)** | Coding Plan API key saved in GNOME Keyring | `api.z.ai/api/monitor/usage/quota/limit` |
 | **Antigravity** | None — uses the account open in the Antigravity app | Local language-server RPC (`RetrieveUserQuotaSummary`, `GetUserStatus`) |
+| **OpenRouter** | API key (or management key) in GNOME Keyring | `openrouter.ai/api/v1/key` (+ best-effort `/api/v1/credits`) |
+| **DeepSeek** | API key in GNOME Keyring | `api.deepseek.com/user/balance` (multi-currency balance) |
+| **Kimi (Moonshot)** | API key in GNOME Keyring | `api.moonshot.ai/v1/users/me/balance` (`.cn` with `--region cn`) |
+| **Custom** | Optional API key in GNOME Keyring | Declarative HTTPS (or opt-in localhost HTTP) endpoint with dot/index JSON extractors |
 
-> The Codex and Claude endpoints are not public APIs and may change upstream.
+> See [docs/PROVIDERS.md](docs/PROVIDERS.md) for verified endpoint schemas, `custom` configuration examples, and evaluated providers excluded for lacking stable public quota APIs. The Codex and Claude endpoints are not public APIs and may change upstream.
 
 ### Antigravity & multi-account tracking
 
@@ -77,7 +81,7 @@ espial.service (systemd) ──▶ state.lock + std::thread::scope pollers ─�
                                                         GNOME Shell top bar + GTK 4 Preferences
 ```
 
-- **Minimal Rust footprint:** ~2.1 MiB (~2.2 MB) stripped release binary with only 3 direct crates (`serde`, `serde_json`, `ureq` with `rustls` + `ring`) — no async runtime and no OpenSSL system linkage.
+- **Minimal Rust footprint:** ~2.2 MiB stripped release binary with `#![forbid(unsafe_code)]` and only 3 direct crates (`serde`, `serde_json`, `ureq` with `rustls` + `ring`, 53 packages in `Cargo.lock`) — no async runtime and no OpenSSL system linkage.
 - **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock` (paired with `config.lock` for config mutations), fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
 - **Event-driven Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes rather than polling; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
 - **Agent-native MCP server (`espial mcp`):** Zero-dependency read-only stdio JSON-RPC 2.0 server with strict input schemas, bounded framing, rate limiting, and secret/PII redaction ([docs/AGENT_API.md](docs/AGENT_API.md)).
@@ -108,24 +112,24 @@ Full tool schemas and threat model: [docs/AGENT_API.md](docs/AGENT_API.md).
 
 ## Installation
 
-Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecret-tools`, if using Z.ai keys), plus Rust `>= 1.89` (`cargo`) and a C compiler (`gcc`, needed to compile `ring`) when building from source.
+Requirements: `glib-compile-schemas` (`libglib2.0-bin`), `secret-tool` (`libsecret-tools`, if using keyring-stored API keys), plus Rust `>= 1.89` (`cargo`) and a C compiler (`gcc`, needed to compile `ring`) when building from source.
 
 ### Option 1: Verified release archives
 
-Download the latest release assets (`espial-0.3.1-x86_64-linux-gnu.tar.gz` or `espial-0.3.1.tar.gz`, optional `espial@hamza-gouda-0.3.1.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
+Download the latest release assets (`espial-0.4.0-x86_64-linux-gnu.tar.gz` or `espial-0.4.0.tar.gz`, optional `espial@hamza-gouda-0.4.0.shell-extension.zip`, and `SHA256SUMS`) from [Releases](https://github.com/hamza-gouda1/espial/releases/latest) and verify integrity before installing:
 
 ```bash
 sha256sum -c SHA256SUMS
 # Optional SLSA build provenance check via GitHub CLI:
-gh attestation verify espial-0.3.1-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
+gh attestation verify espial-0.4.0-x86_64-linux-gnu.tar.gz --repo hamza-gouda1/espial
 ```
 
 Then either unpack the source tarball and run `./install.sh`, or install the prebuilt binary + extension bundle:
 
 ```bash
-tar -xzf espial-0.3.1-x86_64-linux-gnu.tar.gz
-install -Dm755 espial-0.3.1-x86_64-linux-gnu/espial ~/.local/bin/espial
-gnome-extensions install --force espial@hamza-gouda-0.3.1.shell-extension.zip
+tar -xzf espial-0.4.0-x86_64-linux-gnu.tar.gz
+install -Dm755 espial-0.4.0-x86_64-linux-gnu/espial ~/.local/bin/espial
+gnome-extensions install --force espial@hamza-gouda-0.4.0.shell-extension.zip
 gnome-extensions enable espial@hamza-gouda
 ~/.local/bin/espial service --install
 systemctl --user daemon-reload && systemctl --user enable --now espial.service && systemctl --user restart espial.service
@@ -157,10 +161,16 @@ espial --cached                read cached state without polling
 espial --json                  machine-readable JSON for top bars or scripts
 
 espial add                     guided setup (service + name)
-espial add codex  <name> [--label "Shown name"] [--device]
-espial add claude <name> [--label "Shown name"]
-espial add zai    <name> [--label "Shown name"]
+espial add codex      <name> [--label "Shown name"] [--device]
+espial add claude     <name> [--label "Shown name"]
+espial add zai        <name> [--label "Shown name"]
+espial add openrouter <name> [--label "Shown name"]
+espial add deepseek   <name> [--label "Shown name"]
+espial add kimi       <name> [--label "Shown name"] [--region global|cn]
+espial add custom     <name> --url <https://...> [--allow-http-localhost] [--no-auth]
 espial login <id> [--device]   sign an account in again after an expired session
+espial recommend [--provider <id>] [--json]
+                               rank usable accounts by remaining quota or balance
 espial list                    list accounts, state, and login storage
 espial rename <id> "Label"     rename an account
 espial hide <id|service>       hide an account or service (e.g. glm)
@@ -181,7 +191,7 @@ espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
 - `~/.local/share/espial/accounts/<id>/` — isolated Codex/Claude login directories (mode `0700`)
 - `~/.local/share/espial/state.json` — latest cached quota snapshots (mode `0600`; omitted emails/tokens in `espial --json` and `espial mcp` responses)
 - `~/.local/share/espial/history.jsonl` & `mcp-audit.jsonl` — usage change history and optional MCP audit log (mode `0600`; numeric usage/event records with no raw tokens or emails)
-- Z.ai API keys — stored in GNOME Keyring (`service=espial`, `account=<id>`)
+- API keys (Z.ai, OpenRouter, DeepSeek, Kimi, and custom) — stored in GNOME Keyring (`service=espial`, `account=<id>`)
 
 ## Development & Testing
 
@@ -189,7 +199,7 @@ espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
 ./dev/check.sh
 ```
 
-Runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` (49 unit tests + 2 CLI integration tests + 3 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), Python syntax & reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
+Runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` (90 unit tests + 3 CLI integration tests + 4 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), Python syntax & reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
 
 See [docs/RELEASE_CHECKS.md](docs/RELEASE_CHECKS.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 

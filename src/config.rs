@@ -2,101 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The account list: `~/.config/espial/config.json`.
 
+use crate::providers::custom::CustomConfig;
+pub use crate::providers::Provider;
 use crate::util;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Provider {
-    Codex,
-    Claude,
-    Zai,
-    Antigravity,
-}
-
-impl Provider {
-    /// In the order the guided `espial add` lists them.
-    pub const ALL: [Provider; 4] = [
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::Claude,
-        Provider::Zai,
-    ];
-
-    /// Names people may type for each service.
-    pub fn aliases(self) -> &'static [&'static str] {
-        match self {
-            Provider::Codex => &["codex", "openai", "chatgpt"],
-            Provider::Antigravity => &["antigravity", "agy", "ag", "google", "gemini"],
-            Provider::Claude => &["claude", "anthropic"],
-            Provider::Zai => &["zai", "z.ai", "zcode", "glm"],
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Provider> {
-        let s = s.trim().to_ascii_lowercase();
-        Provider::ALL
-            .into_iter()
-            .find(|p| p.aliases().contains(&s.as_str()))
-    }
-
-    /// Read a free-form answer to "which service?": a number from the list, a name, the start
-    /// of a name ("anti"), or a name with the account name attached ("antigravity_main_acc",
-    /// "codex work"). Returns the service and, when given, the account name.
-    pub fn understand(answer: &str) -> Option<(Provider, Option<String>)> {
-        let a = answer.trim().to_ascii_lowercase();
-        if a.is_empty() {
-            return None;
-        }
-        if let Ok(n) = a.parse::<usize>() {
-            return Provider::ALL.get(n.checked_sub(1)?).map(|p| (*p, None));
-        }
-        if let Some(p) = Provider::parse(&a) {
-            return Some((p, None));
-        }
-        let is_sep = |c: char| matches!(c, '_' | '-' | ' ' | ':' | '/' | '.');
-        for p in Provider::ALL {
-            for alias in p.aliases() {
-                if let Some(rest) = a.strip_prefix(alias) {
-                    if rest.starts_with(is_sep) {
-                        let name = rest.trim_start_matches(is_sep).trim();
-                        if !name.is_empty() {
-                            return Some((p, Some(name.to_string())));
-                        }
-                    }
-                }
-            }
-        }
-        let mut hits = Provider::ALL
-            .into_iter()
-            .filter(|p| p.aliases().iter().any(|al| al.starts_with(a.as_str())));
-        match (hits.next(), hits.next()) {
-            (Some(p), None) => Some((p, None)),
-            _ => None, // nothing, or ambiguous like "c" (codex / claude)
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Provider::Codex => "codex",
-            Provider::Claude => "claude",
-            Provider::Zai => "zai",
-            Provider::Antigravity => "antigravity",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Provider::Codex => "Codex",
-            Provider::Claude => "Claude",
-            Provider::Zai => "Z.ai",
-            Provider::Antigravity => "Antigravity",
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
@@ -116,6 +28,12 @@ pub struct Account {
     /// Hidden from the top bar, menu, default CLI output, alerts, and background polling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Optional region override for multi-region API providers (e.g. Kimi: "global" or "cn").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Declarative HTTP configuration for `Provider::Custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomConfig>,
 }
 
 impl Account {
@@ -236,6 +154,8 @@ impl Config {
                             shared: true,
                             email: None,
                             hidden: false,
+                            region: None,
+                            custom: None,
                         },
                     );
                 }
@@ -254,6 +174,8 @@ impl Config {
                         shared: true,
                         email: None,
                         hidden: false,
+                        region: None,
+                        custom: None,
                     });
                 }
             }
@@ -320,6 +242,8 @@ impl Config {
             shared: true,
             email: Some(email),
             hidden: false,
+            region: None,
+            custom: None,
         });
         Some(id)
     }
@@ -420,7 +344,11 @@ mod tests {
         assert_eq!(u("z"), Some((Provider::Zai, None)));
         assert_eq!(u("gemini"), Some((Provider::Antigravity, None)));
         assert_eq!(u("c"), None); // codex or claude?
-        assert_eq!(u("5"), None);
+        assert_eq!(u("5"), Some((Provider::Openrouter, None)));
+        assert_eq!(u("6"), Some((Provider::Deepseek, None)));
+        assert_eq!(u("7"), Some((Provider::Kimi, None)));
+        assert_eq!(u("8"), Some((Provider::Custom, None)));
+        assert_eq!(u("9"), None);
         assert_eq!(u("0"), None);
         assert_eq!(u("agx"), None);
         assert_eq!(u(""), None);
@@ -437,6 +365,8 @@ mod tests {
             shared: false,
             email: None,
             hidden: false,
+            region: None,
+            custom: None,
         });
         cfg.accounts.push(Account {
             id: "claude-main".into(),
@@ -446,6 +376,8 @@ mod tests {
             shared: false,
             email: None,
             hidden: false,
+            region: None,
+            custom: None,
         });
 
         let json_default = serde_json::to_string(&cfg.accounts[0]).unwrap();

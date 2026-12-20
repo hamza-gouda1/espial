@@ -1,6 +1,6 @@
 // Copyright (C) Hamza Gouda
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Secrets (Z.ai API keys) in GNOME Keyring via `secret-tool`.
+//! Secrets (provider API keys) in GNOME Keyring via `secret-tool`.
 
 use std::io::Read;
 use std::process::{Command, Stdio};

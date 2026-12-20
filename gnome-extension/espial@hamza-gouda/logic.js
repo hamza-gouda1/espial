@@ -2,11 +2,70 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 export const SERVICES = [
-    {id: 'codex', title: 'Codex', tag: 'Codex'},
-    {id: 'antigravity', title: 'Antigravity', tag: 'AG'},
-    {id: 'claude', title: 'Claude', tag: 'Claude'},
-    {id: 'zai', title: 'Z.ai', tag: 'GLM'},
+    {id: 'codex', title: 'Codex', tag: 'Codex', auth: 'cli'},
+    {id: 'antigravity', title: 'Antigravity', tag: 'AG', auth: 'app'},
+    {id: 'claude', title: 'Claude', tag: 'Claude', auth: 'cli'},
+    {id: 'zai', title: 'Z.ai', tag: 'GLM', auth: 'keyring'},
+    {id: 'openrouter', title: 'OpenRouter', tag: 'OR', auth: 'keyring'},
+    {id: 'deepseek', title: 'DeepSeek', tag: 'DS', auth: 'keyring'},
+    {id: 'kimi', title: 'Kimi', tag: 'Kimi', auth: 'keyring'},
+    {id: 'custom', title: 'Custom', tag: 'Custom', auth: 'optional_keyring'},
 ];
+
+function titleCaseId(id) {
+    return String(id || 'Custom')
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map(part => part[0].toUpperCase() + part.slice(1))
+        .join(' ');
+}
+
+/**
+ * Resolve provider metadata from CLI JSON (`data.providers`), falling back to
+ * built-in `SERVICES`, and appending any unknown provider ids seen in `data.accounts`.
+ */
+export function resolveServices(data) {
+    const out = [];
+    const seen = new Set();
+    const base = Array.isArray(data?.providers) && data.providers.length
+        ? data.providers
+        : SERVICES;
+
+    for (const s of base) {
+        if (!s?.id || seen.has(s.id))
+            continue;
+        seen.add(s.id);
+        out.push({
+            id: s.id,
+            title: s.title || titleCaseId(s.id),
+            tag: s.tag || titleCaseId(s.id).slice(0, 6),
+            auth: s.auth || 'custom',
+        });
+    }
+    for (const acc of data?.accounts ?? []) {
+        const pid = acc?.provider;
+        if (!pid || seen.has(pid))
+            continue;
+        seen.add(pid);
+        const title = titleCaseId(pid);
+        out.push({
+            id: pid,
+            title,
+            tag: title.slice(0, 6),
+            auth: 'custom',
+        });
+    }
+    return out;
+}
+
+export function accountSourceLabel(acc, services = SERVICES) {
+    const svc = services.find(s => s.id === acc?.provider);
+    if (svc?.auth === 'app')
+        return `${svc.title} app`;
+    if (svc?.auth === 'keyring' || svc?.auth === 'optional_keyring')
+        return 'API key';
+    return acc?.shared ? 'App login' : 'Own login';
+}
 
 export function fmtDur(secs) {
     if (secs <= 0)
@@ -27,11 +86,41 @@ export const fmtAgo = secs => (secs < 60 ? 'just now' : `${fmtDur(secs)} ago`);
 export const level = left => (left >= 40 ? 'ok' : left >= 15 ? 'warn' : 'low');
 export const pct = v => `${Math.round(v)}%`;
 
+export const hasBalance = acc =>
+    typeof acc?.balance?.remaining === 'number' && Number.isFinite(acc.balance.remaining);
+
+export function fmtBalance(balance, {short = false} = {}) {
+    const raw = typeof balance?.remaining === 'number' && Number.isFinite(balance.remaining)
+        ? balance.remaining
+        : 0;
+    const sign = raw < 0 ? '-' : '';
+    const abs = Math.abs(raw).toFixed(2);
+    const cur = String(balance?.currency ?? 'USD').trim().toUpperCase();
+    let amount;
+    if (cur === 'USD')
+        amount = `${sign}$${abs}`;
+    else if (cur === 'EUR')
+        amount = `${sign}€${abs}`;
+    else if (cur === 'CNY' || cur === 'JPY')
+        amount = `${sign}¥${abs}`;
+    else if (cur === 'GBP')
+        amount = `${sign}£${abs}`;
+    else if (cur)
+        amount = `${sign}${abs} ${cur}`;
+    else
+        amount = `${sign}${abs}`;
+    return short ? amount : `${amount} left`;
+}
+
+export const balanceLevel = acc =>
+    (acc?.blocked || !hasBalance(acc) || acc.balance.remaining <= 0) ? 'low' : 'ok';
+
 export const isMain = w => w.name === '5h' || w.name === 'week';
 export const needsSignIn = acc => /espial login/.test(acc.error ?? '');
 export const plainError = text => text.replace(/: run `espial login [^`]+`/, '');
-export const hasQuota = acc => !acc.error && acc.headroom !== null && acc.headroom !== undefined;
-export const hasCachedQuota = acc => acc.headroom !== null && acc.headroom !== undefined;
+export const hasHeadroom = acc => acc.headroom !== null && acc.headroom !== undefined && Number.isFinite(acc.headroom);
+export const hasQuota = acc => !acc.error && (hasHeadroom(acc) || hasBalance(acc));
+export const hasCachedQuota = acc => hasHeadroom(acc) || hasBalance(acc);
 export const resets = acc => (acc.perks ?? []).filter(p => p.kind === 'reset');
 export const usableResets = acc => resets(acc).filter(p => p.usable !== false);
 
@@ -60,7 +149,7 @@ export function bestPool(acc) {
     return pools(acc).sort((a, b) => left(b) - left(a))[0] ?? null;
 }
 
-/** "100/59%": the 5-hour and weekly quota left in an account's roomiest pool. */
+/** "100/59%" or "$12.50": compact readout for the top bar and switch banners. */
 export function panelNumbers(acc) {
     const g = bestPool(acc);
     const v = ['5h', 'week']
@@ -69,14 +158,30 @@ export function panelNumbers(acc) {
         .map(w => Math.round(w.left_pct));
     if (v.length)
         return `${v.join('/')}%`;
-    return hasCachedQuota(acc) ? pct(acc.headroom) : '—';
+    if (hasHeadroom(acc))
+        return pct(acc.headroom);
+    if (hasBalance(acc))
+        return fmtBalance(acc.balance, {short: true});
+    return '—';
+}
+
+function compareAccounts(a, b) {
+    const ah = hasHeadroom(a);
+    const bh = hasHeadroom(b);
+    if (ah && bh)
+        return b.headroom - a.headroom;
+    if (ah !== bh)
+        return ah ? -1 : 1;
+    const ab = hasBalance(a) ? a.balance.remaining : -Infinity;
+    const bb = hasBalance(b) ? b.balance.remaining : -Infinity;
+    return bb - ab;
 }
 
 /** Pick the best visible account for a service, falling back to cached numbers on transient errors. */
 export function selectBestAccount(accounts) {
     return (
-        accounts.filter(hasQuota).sort((a, b) => b.headroom - a.headroom)[0] ??
-        accounts.filter(a => hasCachedQuota(a) && !needsSignIn(a)).sort((a, b) => b.headroom - a.headroom)[0] ??
+        accounts.filter(hasQuota).sort(compareAccounts)[0] ??
+        accounts.filter(a => hasCachedQuota(a) && !needsSignIn(a)).sort(compareAccounts)[0] ??
         null
     );
 }
