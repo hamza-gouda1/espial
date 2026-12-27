@@ -1,0 +1,1477 @@
+// Copyright (C) Hamza Gouda
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Privacy-first local token usage reader and incremental `(dev, ino)` cache.
+//!
+//! Reads strictly numeric token counts, timestamps, event types, and sanitized
+//! model names from local provider JSONL logs:
+//! - Claude Code: `~/.claude/projects/**/*.jsonl` (including `subagents/*.jsonl`) — verified on disk.
+//! - Codex CLI: `~/.codex/sessions/**/*.jsonl` and `~/.codex/archived_sessions/**/*.jsonl` —
+//!   implemented from the upstream `openai/codex` rollout schema; not verified against live
+//!   Codex files on this machine.
+//! - Antigravity: `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` and
+//!   `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` — verified on disk
+//!   (`CHECKPOINT` entries are distinct compaction API calls and add to `PLANNER_RESPONSE` counts).
+//!
+//! Prompt text, chat contents, tool outputs, file paths, project/folder names,
+//! and credentials are never stored, cached, logged, or emitted. Cache entries
+//! in `~/.local/share/espial/usage-cache.json` (`0600`) are keyed strictly by
+//! `"<dev>:<ino>"`.
+
+use crate::util;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BYTES_PER_FILE_SCAN: u64 = 128 * 1024 * 1024;
+const MAX_FILES_PER_PROVIDER: usize = 5_000;
+const MAX_CLAUDE_DEDUP_ENTRIES: usize = 64;
+const MAX_MODEL_LEN: usize = 80;
+const CLAUDE_MAX_DEPTH: usize = 4;
+const CODEX_MAX_DEPTH: usize = 5;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageProvider {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl UsageProvider {
+    pub const fn all() -> [UsageProvider; 3] {
+        [
+            UsageProvider::Claude,
+            UsageProvider::Codex,
+            UsageProvider::Antigravity,
+        ]
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            UsageProvider::Claude => "claude",
+            UsageProvider::Codex => "codex",
+            UsageProvider::Antigravity => "antigravity",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            UsageProvider::Claude => "Claude Code",
+            UsageProvider::Codex => "Codex CLI",
+            UsageProvider::Antigravity => "Antigravity",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<UsageProvider> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(UsageProvider::Claude),
+            "codex" => Some(UsageProvider::Codex),
+            "antigravity" => Some(UsageProvider::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub requests: u64,
+}
+
+impl TokenCounts {
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    pub fn add_assign(&mut self, other: TokenCounts) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.requests = self.requests.saturating_add(other.requests);
+    }
+
+    pub fn max_tokens(self, other: TokenCounts) -> TokenCounts {
+        TokenCounts {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_read: self.cache_read.max(other.cache_read),
+            cache_write: self.cache_write.max(other.cache_write),
+            requests: self.requests,
+        }
+    }
+
+    pub fn token_delta_from(self, prev: TokenCounts) -> TokenCounts {
+        TokenCounts {
+            input: self.input.saturating_sub(prev.input),
+            output: self.output.saturating_sub(prev.output),
+            cache_read: self.cache_read.saturating_sub(prev.cache_read),
+            cache_write: self.cache_write.saturating_sub(prev.cache_write),
+            requests: 0,
+        }
+    }
+
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        let total_in = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
+        if total_in == 0 {
+            None
+        } else {
+            Some(self.cache_read as f64 / total_in as f64)
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DailyModelBucket {
+    pub date: String,
+    pub model: String,
+    pub counts: TokenCounts,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexTotal {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub reasoning_output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
+impl CodexTotal {
+    fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.cached_input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_output_tokens == 0
+            && self.total_tokens == 0
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CodexFileState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_total: Option<CodexTotal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<CodexTotal>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeSeenMsg {
+    pub id_hash: u64,
+    pub date: String,
+    pub model: String,
+    pub counts: TokenCounts,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ClaudeDedupState {
+    #[serde(default)]
+    pub recent: Vec<ClaudeSeenMsg>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CachedFile {
+    pub dev: u64,
+    pub ino: u64,
+    pub provider: UsageProvider,
+    pub offset: u64,
+    pub size: u64,
+    pub mtime_secs: i64,
+    #[serde(default)]
+    pub buckets: Vec<DailyModelBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_dedup: Option<ClaudeDedupState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_state: Option<CodexFileState>,
+}
+
+impl CachedFile {
+    fn new(dev: u64, ino: u64, provider: UsageProvider) -> Self {
+        Self {
+            dev,
+            ino,
+            provider,
+            offset: 0,
+            size: 0,
+            mtime_secs: 0,
+            buckets: Vec::new(),
+            claude_dedup: None,
+            codex_state: None,
+        }
+    }
+
+    fn reset(&mut self, provider: UsageProvider) {
+        self.provider = provider;
+        self.offset = 0;
+        self.size = 0;
+        self.mtime_secs = 0;
+        self.buckets.clear();
+        self.claude_dedup = None;
+        self.codex_state = None;
+    }
+
+    fn add_to_bucket(&mut self, date: &str, model: &str, counts: TokenCounts) {
+        if let Some(b) = self
+            .buckets
+            .iter_mut()
+            .find(|b| b.date == date && b.model == model)
+        {
+            b.counts.add_assign(counts);
+        } else {
+            self.buckets.push(DailyModelBucket {
+                date: date.to_string(),
+                model: model.to_string(),
+                counts,
+            });
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    #[serde(default)]
+    pub malformed_lines: u64,
+    #[serde(default)]
+    pub oversized_lines: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UsageCache {
+    pub schema_version: u32,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub files: BTreeMap<String, CachedFile>,
+    #[serde(default)]
+    pub stats: CacheStats,
+}
+
+impl UsageCache {
+    fn empty(now: i64) -> Self {
+        Self {
+            schema_version: CACHE_SCHEMA_VERSION,
+            updated_at: now,
+            files: BTreeMap::new(),
+            stats: CacheStats::default(),
+        }
+    }
+}
+
+pub struct UsageSources {
+    pub claude_roots: Vec<PathBuf>,
+    pub codex_roots: Vec<PathBuf>,
+    pub antigravity_roots: Vec<PathBuf>,
+}
+
+impl UsageSources {
+    pub fn default_for_home(home: &Path) -> Self {
+        Self {
+            claude_roots: vec![home.join(".claude/projects")],
+            codex_roots: vec![
+                home.join(".codex/sessions"),
+                home.join(".codex/archived_sessions"),
+            ],
+            antigravity_roots: vec![
+                home.join(".gemini/antigravity/brain"),
+                home.join(".gemini/antigravity-cli/brain"),
+            ],
+        }
+    }
+}
+
+pub fn cache_path() -> PathBuf {
+    util::data_dir().join("usage-cache.json")
+}
+
+pub fn lock_path() -> PathBuf {
+    util::data_dir().join("usage.lock")
+}
+
+/// Strictly validate and normalize a model name for safe storage and display.
+/// Allows ASCII `[A-Za-z0-9._:-]` plus at most one `/` separator, starting with
+/// ASCII alphanumeric, up to 80 characters. Rejects `<synthetic>`, `..`, `@`, and
+/// path-like strings.
+pub fn sanitize_model_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > MAX_MODEL_LEN || s.eq_ignore_ascii_case("<synthetic>") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if s.contains("..") || s.starts_with('/') || s.ends_with('/') {
+        return None;
+    }
+    let mut slashes = 0usize;
+    for &b in bytes {
+        if b == b'/' {
+            slashes += 1;
+            if slashes > 1 {
+                return None;
+            }
+        } else if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')) {
+            return None;
+        }
+    }
+    if let Some((left, right)) = s.split_once('/') {
+        if left.is_empty() || right.is_empty() || !right.as_bytes()[0].is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    Some(s.to_string())
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Open a regular non-symlink file and verify `(dev, ino)` matches `symlink_metadata`.
+fn open_regular_no_symlink(path: &Path) -> Option<(File, fs::Metadata)> {
+    let sym = fs::symlink_metadata(path).ok()?;
+    if !sym.file_type().is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.dev() != sym.dev() || meta.ino() != sym.ino() {
+        return None;
+    }
+    Some((file, meta))
+}
+
+/// Read `~/.local/share/espial/usage-cache.json` without creating or mutating files.
+/// Rejects symlinks, non-regular files, oversized files, corrupt JSON, and unknown schema versions.
+pub fn load_cache_readonly(path: &Path) -> Option<UsageCache> {
+    let (file, meta) = open_regular_no_symlink(path)?;
+    if meta.len() > MAX_CACHE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let cache: UsageCache = serde_json::from_slice(&buf).ok()?;
+    if cache.schema_version != CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    Some(cache)
+}
+
+pub fn refresh_default(now: i64) -> Result<UsageCache, String> {
+    let sources = UsageSources::default_for_home(&util::home());
+    refresh_cache_at(&cache_path(), &lock_path(), &sources, now, false)
+}
+
+pub fn refresh_default_if_stale(min_age_secs: i64, now: i64) {
+    let cp = cache_path();
+    if let Some(existing) = load_cache_readonly(&cp) {
+        if now >= existing.updated_at && now - existing.updated_at < min_age_secs {
+            return;
+        }
+    }
+    let sources = UsageSources::default_for_home(&util::home());
+    let _ = refresh_cache_at(&cp, &lock_path(), &sources, now, true);
+}
+
+pub fn refresh_cache_at(
+    cache_path: &Path,
+    lock_path: &Path,
+    sources: &UsageSources,
+    now: i64,
+    non_blocking_lock: bool,
+) -> Result<UsageCache, String> {
+    if let Some(dir) = lock_path.parent() {
+        let owned = [util::config_dir(), util::data_dir()];
+        if owned.iter().any(|r| dir.starts_with(r)) {
+            util::mkdir_private(dir).map_err(|e| format!("{}: {e}", util::tilde(dir)))?;
+        } else {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| format!("opening usage lock: {e}"))?;
+    if lock.try_lock().is_err() {
+        if non_blocking_lock {
+            return Ok(load_cache_readonly(cache_path).unwrap_or_else(|| UsageCache::empty(now)));
+        }
+        lock.lock()
+            .map_err(|e| format!("locking usage cache: {e}"))?;
+    }
+
+    let existed = cache_path.is_file();
+    let mut cache = load_cache_readonly(cache_path).unwrap_or_else(|| UsageCache::empty(now));
+    let mut dirty = !existed;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut discovered: Vec<(UsageProvider, PathBuf, fs::Metadata)> = Vec::new();
+    collect_jsonl_recursive(
+        UsageProvider::Claude,
+        &sources.claude_roots,
+        CLAUDE_MAX_DEPTH,
+        &mut discovered,
+    );
+    collect_jsonl_recursive(
+        UsageProvider::Codex,
+        &sources.codex_roots,
+        CODEX_MAX_DEPTH,
+        &mut discovered,
+    );
+    collect_antigravity_transcripts(&sources.antigravity_roots, &mut discovered);
+
+    for (provider, path, sym_meta) in discovered {
+        let dev = sym_meta.dev();
+        let ino = sym_meta.ino();
+        let key = format!("{dev}:{ino}");
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let size = sym_meta.len();
+        let mtime_secs = sym_meta.mtime();
+
+        if let Some(existing) = cache.files.get(&key) {
+            if existing.provider == provider
+                && existing.size == size
+                && existing.mtime_secs == mtime_secs
+                && existing.offset == size
+            {
+                continue;
+            }
+        }
+
+        let Some((mut file, meta)) = open_regular_no_symlink(&path) else {
+            seen_keys.remove(&key);
+            continue;
+        };
+        let actual_size = meta.len();
+        let actual_mtime = meta.mtime();
+
+        let entry = cache
+            .files
+            .entry(key)
+            .or_insert_with(|| CachedFile::new(dev, ino, provider));
+
+        if entry.provider != provider
+            || actual_size < entry.offset
+            || (actual_size == entry.offset && entry.mtime_secs != actual_mtime)
+        {
+            entry.reset(provider);
+            dirty = true;
+        } else if entry.offset == actual_size && entry.mtime_secs == actual_mtime {
+            continue;
+        }
+
+        let old_offset = entry.offset;
+        if actual_size > entry.offset {
+            if file.seek(SeekFrom::Start(entry.offset)).is_err() {
+                continue;
+            }
+            let scan_stats = scan_file_append(&mut file, entry, actual_size);
+            cache.stats.malformed_lines = cache
+                .stats
+                .malformed_lines
+                .saturating_add(scan_stats.malformed_lines);
+            cache.stats.oversized_lines = cache
+                .stats
+                .oversized_lines
+                .saturating_add(scan_stats.oversized_lines);
+            if entry.offset != old_offset
+                || scan_stats.malformed_lines > 0
+                || scan_stats.oversized_lines > 0
+            {
+                dirty = true;
+            }
+        }
+        if entry.size != actual_size || entry.mtime_secs != actual_mtime {
+            entry.size = actual_size;
+            entry.mtime_secs = actual_mtime;
+            dirty = true;
+        }
+    }
+
+    let before_prune = cache.files.len();
+    cache.files.retain(|k, _| seen_keys.contains(k));
+    if cache.files.len() != before_prune {
+        dirty = true;
+    }
+
+    if dirty {
+        cache.updated_at = now;
+        let data =
+            serde_json::to_vec(&cache).map_err(|e| format!("serializing usage cache: {e}"))?;
+        if data.len() as u64 <= MAX_CACHE_BYTES {
+            util::write_private(cache_path, &data)
+                .map_err(|e| format!("saving usage cache: {e}"))?;
+        }
+    }
+
+    Ok(cache)
+}
+
+fn collect_jsonl_recursive(
+    provider: UsageProvider,
+    roots: &[PathBuf],
+    max_depth: usize,
+    out: &mut Vec<(UsageProvider, PathBuf, fs::Metadata)>,
+) {
+    let mut count = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    for root in roots {
+        let Ok(meta) = fs::symlink_metadata(root) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            stack.push((root.clone(), 0));
+        }
+    }
+    while let Some((dir, depth)) = stack.pop() {
+        if count >= MAX_FILES_PER_PROVIDER {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if count >= MAX_FILES_PER_PROVIDER {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == "jsonl")
+            {
+                out.push((provider, path, meta));
+                count += 1;
+            }
+        }
+    }
+}
+
+fn collect_antigravity_transcripts(
+    roots: &[PathBuf],
+    out: &mut Vec<(UsageProvider, PathBuf, fs::Metadata)>,
+) {
+    let mut count = 0usize;
+    for root in roots {
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            continue;
+        };
+        if !root_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in children {
+            if count >= MAX_FILES_PER_PROVIDER {
+                break;
+            }
+            let Ok(cm) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if !cm.file_type().is_dir() {
+                continue;
+            }
+            // Check intermediate dirs are not symlinks either.
+            let sys_dir = child.join(".system_generated");
+            let logs_dir = sys_dir.join("logs");
+            let Ok(sm) = fs::symlink_metadata(&sys_dir) else {
+                continue;
+            };
+            if !sm.file_type().is_dir() {
+                continue;
+            }
+            let Ok(lm) = fs::symlink_metadata(&logs_dir) else {
+                continue;
+            };
+            if !lm.file_type().is_dir() {
+                continue;
+            }
+            let transcript = logs_dir.join("transcript.jsonl");
+            let Ok(tm) = fs::symlink_metadata(&transcript) else {
+                continue;
+            };
+            if tm.file_type().is_file() {
+                out.push((UsageProvider::Antigravity, transcript, tm));
+                count += 1;
+            }
+        }
+    }
+}
+
+enum LineOutcome {
+    Eof,
+    Line {
+        bytes: Vec<u8>,
+        raw_len: u64,
+        terminated: bool,
+    },
+    Oversized {
+        raw_len: u64,
+        terminated: bool,
+    },
+    IoErr,
+}
+
+fn read_bounded_jsonl_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> LineOutcome {
+    let mut buf = Vec::new();
+    let mut raw_len: u64 = 0;
+    let mut too_long = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(a) => a,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return LineOutcome::IoErr,
+        };
+        if avail.is_empty() {
+            if raw_len == 0 {
+                return LineOutcome::Eof;
+            }
+            if too_long {
+                return LineOutcome::Oversized {
+                    raw_len,
+                    terminated: false,
+                };
+            }
+            return LineOutcome::Line {
+                bytes: buf,
+                raw_len,
+                terminated: false,
+            };
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = pos + 1;
+            raw_len = raw_len.saturating_add(chunk as u64);
+            if !too_long {
+                if buf.len() + pos > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..pos]);
+                }
+            }
+            reader.consume(chunk);
+            return if too_long {
+                LineOutcome::Oversized {
+                    raw_len,
+                    terminated: true,
+                }
+            } else {
+                LineOutcome::Line {
+                    bytes: buf,
+                    raw_len,
+                    terminated: true,
+                }
+            };
+        }
+        let n = avail.len();
+        raw_len = raw_len.saturating_add(n as u64);
+        if !too_long {
+            if buf.len() + n > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+fn scan_file_append(file: &mut File, entry: &mut CachedFile, file_size: u64) -> CacheStats {
+    let mut stats = CacheStats::default();
+    let remaining_budget = file_size
+        .saturating_sub(entry.offset)
+        .min(MAX_BYTES_PER_FILE_SCAN);
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(remaining_budget));
+    let mut consumed: u64 = 0;
+
+    loop {
+        match read_bounded_jsonl_line(&mut reader, MAX_LINE_BYTES) {
+            LineOutcome::Eof | LineOutcome::IoErr => break,
+            LineOutcome::Oversized {
+                raw_len,
+                terminated,
+            } => {
+                stats.oversized_lines = stats.oversized_lines.saturating_add(1);
+                if terminated {
+                    consumed = consumed.saturating_add(raw_len);
+                } else {
+                    // Unterminated oversized line at EOF: stop without advancing past it.
+                    break;
+                }
+            }
+            LineOutcome::Line {
+                bytes,
+                raw_len,
+                terminated,
+            } => {
+                let line = match std::str::from_utf8(&bytes) {
+                    Ok(s) => s.trim_end_matches('\r'),
+                    Err(_) => {
+                        if terminated {
+                            stats.malformed_lines = stats.malformed_lines.saturating_add(1);
+                            consumed = consumed.saturating_add(raw_len);
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                if line.trim().is_empty() {
+                    if terminated {
+                        consumed = consumed.saturating_add(raw_len);
+                        continue;
+                    }
+                    break;
+                }
+                let ok = match entry.provider {
+                    UsageProvider::Claude => parse_claude_line(line, entry),
+                    UsageProvider::Codex => parse_codex_line(line, entry),
+                    UsageProvider::Antigravity => parse_antigravity_line(line, entry),
+                };
+                if ok {
+                    consumed = consumed.saturating_add(raw_len);
+                } else if terminated {
+                    stats.malformed_lines = stats.malformed_lines.saturating_add(1);
+                    consumed = consumed.saturating_add(raw_len);
+                } else {
+                    // Mid-write trailing line without newline: retry next scan.
+                    break;
+                }
+            }
+        }
+    }
+
+    entry.offset = entry.offset.saturating_add(consumed);
+    stats
+}
+
+// ---------------------------------------------------------------- Claude Code parser
+
+#[derive(Deserialize)]
+struct ClaudeLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    timestamp: Option<String>,
+    #[serde(rename = "isApiErrorMessage", default)]
+    is_api_error: bool,
+    message: Option<ClaudeMessage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage {
+    id: Option<String>,
+    model: Option<String>,
+    usage: Option<ClaudeUsage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+/// Returns `false` only if the line should be treated as malformed (or incomplete EOF line).
+fn parse_claude_line(line: &str, entry: &mut CachedFile) -> bool {
+    if !(line.contains("\"assistant\"") && line.contains("\"usage\"")) {
+        // Only reject as malformed if it doesn't even start like a JSON object when unterminated.
+        return line.trim_start().starts_with('{') && line.trim_end().ends_with('}');
+    }
+    let Ok(rec) = serde_json::from_str::<ClaudeLine>(line) else {
+        return false;
+    };
+    if rec.kind.as_deref() != Some("assistant") || rec.is_api_error {
+        return true;
+    }
+    let Some(msg) = rec.message else {
+        return true;
+    };
+    let Some(usage) = msg.usage else {
+        return true;
+    };
+    let Some(model) = msg.model.as_deref().and_then(sanitize_model_name) else {
+        return true;
+    };
+    let Some(ts) = rec.timestamp.as_deref().and_then(util::parse_iso8601) else {
+        return true;
+    };
+    let date = util::utc_date_from_ts(ts);
+    let incoming = TokenCounts {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        cache_read: usage.cache_read_input_tokens,
+        cache_write: usage.cache_creation_input_tokens,
+        requests: 1,
+    };
+    if incoming.total() == 0 {
+        return true;
+    }
+
+    if let Some(msg_id) = msg.id.as_deref().filter(|s| !s.is_empty()) {
+        let id_hash = fnv1a64(msg_id);
+        let dedup = entry
+            .claude_dedup
+            .get_or_insert_with(ClaudeDedupState::default);
+        if let Some(prev) = dedup.recent.iter_mut().find(|x| x.id_hash == id_hash) {
+            let merged = prev.counts.max_tokens(incoming);
+            let delta = merged.token_delta_from(prev.counts);
+            prev.counts = merged;
+            let prev_date = prev.date.clone();
+            let prev_model = prev.model.clone();
+            if delta.total() > 0 {
+                entry.add_to_bucket(&prev_date, &prev_model, delta);
+            }
+            return true;
+        }
+        if dedup.recent.len() >= MAX_CLAUDE_DEDUP_ENTRIES {
+            dedup.recent.remove(0);
+        }
+        dedup.recent.push(ClaudeSeenMsg {
+            id_hash,
+            date: date.clone(),
+            model: model.clone(),
+            counts: incoming,
+        });
+    }
+
+    entry.add_to_bucket(&date, &model, incoming);
+    true
+}
+
+// ---------------------------------------------------------------- Codex CLI parser
+// Implemented from upstream `openai/codex` rollout schema (`event_msg`/`token_count`
+// using `total_token_usage` deltas / `last_token_usage` dedup + `turn_context` model).
+// Not verified against live Codex files on this machine.
+
+#[derive(Deserialize)]
+struct CodexLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    timestamp: Option<String>,
+    payload: Option<CodexPayload>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    model: Option<String>,
+    info: Option<CodexTokenInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexTokenInfo {
+    total_token_usage: Option<CodexTotal>,
+    last_token_usage: Option<CodexTotal>,
+}
+
+fn parse_codex_line(line: &str, entry: &mut CachedFile) -> bool {
+    if !(line.contains("\"turn_context\"")
+        || line.contains("\"session_meta\"")
+        || line.contains("\"token_count\""))
+    {
+        return line.trim_start().starts_with('{') && line.trim_end().ends_with('}');
+    }
+    let Ok(rec) = serde_json::from_str::<CodexLine>(line) else {
+        return false;
+    };
+    let Some(payload) = rec.payload else {
+        return true;
+    };
+    match rec.kind.as_deref() {
+        Some("turn_context" | "session_meta") => {
+            if let Some(m) = payload.model.as_deref().and_then(sanitize_model_name) {
+                let state = entry
+                    .codex_state
+                    .get_or_insert_with(CodexFileState::default);
+                state.current_model = Some(m);
+            }
+            true
+        }
+        Some("event_msg") if payload.kind.as_deref() == Some("token_count") => {
+            let Some(info) = payload.info else {
+                return true;
+            };
+            let Some(ts) = rec.timestamp.as_deref().and_then(util::parse_iso8601) else {
+                return true;
+            };
+            let date = util::utc_date_from_ts(ts);
+            let state = entry
+                .codex_state
+                .get_or_insert_with(CodexFileState::default);
+
+            let delta: Option<(u64, u64, u64)> =
+                match (info.total_token_usage, info.last_token_usage) {
+                    (Some(tot), last_opt) => {
+                        if state.last_total.as_ref() == Some(&tot) {
+                            // Rate-limit-only rebroadcast: no new tokens consumed.
+                            return true;
+                        }
+                        let d = match &state.last_total {
+                            Some(prev)
+                                if tot.input_tokens >= prev.input_tokens
+                                    && tot.cached_input_tokens >= prev.cached_input_tokens
+                                    && tot.output_tokens >= prev.output_tokens =>
+                            {
+                                Some((
+                                    tot.input_tokens - prev.input_tokens,
+                                    tot.cached_input_tokens - prev.cached_input_tokens,
+                                    tot.output_tokens - prev.output_tokens,
+                                ))
+                            }
+                            Some(_) => last_opt.as_ref().and_then(|lt| {
+                                if state.last_turn.as_ref() == Some(lt) || lt.is_zero() {
+                                    None
+                                } else {
+                                    Some((
+                                        lt.input_tokens,
+                                        lt.cached_input_tokens,
+                                        lt.output_tokens,
+                                    ))
+                                }
+                            }),
+                            None => {
+                                if tot.is_zero() {
+                                    None
+                                } else {
+                                    Some((
+                                        tot.input_tokens,
+                                        tot.cached_input_tokens,
+                                        tot.output_tokens,
+                                    ))
+                                }
+                            }
+                        };
+                        state.last_total = Some(tot);
+                        state.last_turn = last_opt;
+                        d
+                    }
+                    (None, Some(lt)) => {
+                        if state.last_turn.as_ref() == Some(&lt) || lt.is_zero() {
+                            return true;
+                        }
+                        let d = (lt.input_tokens, lt.cached_input_tokens, lt.output_tokens);
+                        state.last_turn = Some(lt);
+                        Some(d)
+                    }
+                    (None, None) => None,
+                };
+
+            let Some((d_in_total, d_cached, d_out)) = delta else {
+                return true;
+            };
+            // In OpenAI/Codex accounting, `cached_input_tokens` is a subset of `input_tokens`,
+            // and `reasoning_output_tokens` is a subset of `output_tokens`.
+            let cache_read = d_cached.min(d_in_total);
+            let input = d_in_total.saturating_sub(cache_read);
+            let counts = TokenCounts {
+                input,
+                output: d_out,
+                cache_read,
+                cache_write: 0,
+                requests: 1,
+            };
+            if counts.total() == 0 {
+                return true;
+            }
+            let model = state
+                .current_model
+                .clone()
+                .unwrap_or_else(|| "codex-unknown".to_string());
+            entry.add_to_bucket(&date, &model, counts);
+            true
+        }
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------- Antigravity parser
+
+#[derive(Deserialize)]
+struct AntigravityLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    created_at: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
+}
+
+fn parse_antigravity_line(line: &str, entry: &mut CachedFile) -> bool {
+    if !(line.contains("\"PLANNER_RESPONSE\"") || line.contains("\"CHECKPOINT\"")) {
+        return line.trim_start().starts_with('{') && line.trim_end().ends_with('}');
+    }
+    let Ok(rec) = serde_json::from_str::<AntigravityLine>(line) else {
+        return false;
+    };
+    let is_checkpoint = match rec.kind.as_deref() {
+        Some("PLANNER_RESPONSE") => false,
+        Some("CHECKPOINT") => true,
+        _ => return true,
+    };
+    let Some(ts) = rec.created_at.as_deref().and_then(util::parse_iso8601) else {
+        return true;
+    };
+    let counts = TokenCounts {
+        input: rec.input_tokens,
+        output: rec.output_tokens,
+        cache_read: rec.cache_read_tokens,
+        cache_write: rec.cache_write_tokens,
+        requests: 1,
+    };
+    if counts.total() == 0 {
+        return true;
+    }
+    let model = rec
+        .model
+        .as_deref()
+        .and_then(sanitize_model_name)
+        .unwrap_or_else(|| {
+            if is_checkpoint {
+                "antigravity-checkpoint".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        });
+    let date = util::utc_date_from_ts(ts);
+    entry.add_to_bucket(&date, &model, counts);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        root: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "espial-usage-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn total_for(cache: &UsageCache, provider: UsageProvider, model: Option<&str>) -> TokenCounts {
+        let mut acc = TokenCounts::default();
+        for f in cache.files.values().filter(|f| f.provider == provider) {
+            for b in &f.buckets {
+                if model.is_none_or(|m| b.model == m) {
+                    acc.add_assign(b.counts);
+                }
+            }
+        }
+        acc
+    }
+
+    #[test]
+    fn sanitize_model_name_rejects_paths_and_synthetic() {
+        assert_eq!(
+            sanitize_model_name("claude-sonnet-5-6").as_deref(),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            sanitize_model_name("openai/gpt-5-codex").as_deref(),
+            Some("openai/gpt-5-codex")
+        );
+        assert_eq!(
+            sanitize_model_name("gemini-4-neon-xhigh").as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(sanitize_model_name("<synthetic>"), None);
+        assert_eq!(sanitize_model_name(""), None);
+        assert_eq!(sanitize_model_name("../etc/passwd"), None);
+        assert_eq!(sanitize_model_name("a/b/c"), None);
+        assert_eq!(sanitize_model_name("/leading"), None);
+        assert_eq!(sanitize_model_name("trailing/"), None);
+        assert_eq!(sanitize_model_name("user@example.com"), None);
+        assert_eq!(sanitize_model_name(&"a".repeat(81)), None);
+    }
+
+    #[test]
+    fn claude_dedups_blocks_skips_errors_and_reads_subagents() {
+        let tmp = TempDir::new("claude");
+        let proj = tmp.root.join(".claude/projects/proj-a");
+        let sub = proj.join("sess-1/subagents");
+        fs::create_dir_all(&sub).unwrap();
+
+        let main_file = proj.join("sess-1.jsonl");
+        let main_content = concat!(
+            r#"{"type":"user","timestamp":"2026-12-27T10:00:00Z","message":{"role":"user","content":"secret prompt"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-27T10:00:01Z","isApiErrorMessage":true,"message":{"id":"msg_err","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-27T10:00:02Z","message":{"id":"msg_1","model":"claude-sonnet-5-6","usage":{"input_tokens":10,"output_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":200}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-27T10:00:03Z","message":{"id":"msg_1","model":"claude-sonnet-5-6","usage":{"input_tokens":10,"output_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":200}}}"#,
+            "\n"
+        );
+        fs::write(&main_file, main_content).unwrap();
+
+        let sub_file = sub.join("agent-1.jsonl");
+        fs::write(
+            &sub_file,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-12-27T10:05:00Z","message":{"id":"msg_sub","model":"claude-haiku-5-5","usage":{"input_tokens":5,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":0}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+        let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+
+        let s = total_for(&cache, UsageProvider::Claude, Some("claude-sonnet-5-6"));
+        assert_eq!(s.input, 10);
+        assert_eq!(s.output, 100);
+        assert_eq!(s.cache_read, 500);
+        assert_eq!(s.cache_write, 200);
+        assert_eq!(s.requests, 1);
+
+        let h = total_for(&cache, UsageProvider::Claude, Some("claude-haiku-5-5"));
+        assert_eq!(h.total(), 75);
+        assert_eq!(h.requests, 1);
+
+        // Append a later block for msg_1 with higher final output_tokens: only the delta is added.
+        let mut f = OpenOptions::new().append(true).open(&main_file).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-12-27T10:00:05Z","message":{{"id":"msg_1","model":"claude-sonnet-5-6","usage":{{"input_tokens":10,"output_tokens":250,"cache_read_input_tokens":500,"cache_creation_input_tokens":200}}}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        let cache2 = refresh_cache_at(&cp, &lp, &sources, 1001, false).unwrap();
+        let s2 = total_for(&cache2, UsageProvider::Claude, Some("claude-sonnet-5-6"));
+        assert_eq!(s2.input, 10);
+        assert_eq!(s2.output, 250);
+        assert_eq!(s2.cache_read, 500);
+        assert_eq!(s2.cache_write, 200);
+        assert_eq!(s2.requests, 1);
+    }
+
+    #[test]
+    fn codex_rollout_deltas_rebroadcast_and_drop_fallback() {
+        let tmp = TempDir::new("codex");
+        let sess_dir = tmp.root.join(".codex/sessions/2026/12/27");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let file = sess_dir.join("rollout-1.jsonl");
+        let content = concat!(
+            r#"{"type":"session_meta","timestamp":"2026-12-27T09:00:00Z","payload":{"model":"gpt-5-codex"}}"#,
+            "\n",
+            r#"{"type":"turn_context","timestamp":"2026-12-27T09:00:01Z","payload":{"model":"gpt-5-codex"}}"#,
+            "\n",
+            // Turn 1: input_tokens=1000 includes cached=400 -> non-cached=600, cached=400, output=150 (reasoning=50 is subset).
+            r#"{"type":"event_msg","timestamp":"2026-12-27T09:00:05Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":1150},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":1150}}}}"#,
+            "\n",
+            // Rate-limit-only rebroadcast: identical total_token_usage -> must be ignored.
+            r#"{"type":"event_msg","timestamp":"2026-12-27T09:00:06Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":1150},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":150,"reasoning_output_tokens":50,"total_tokens":1150}}}}"#,
+            "\n",
+            // Model switch + Turn 2: delta input=500 (cached=200 -> non-cached=300), output=100.
+            r#"{"type":"turn_context","timestamp":"2026-12-27T09:01:00Z","payload":{"model":"gpt-5-mini"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-12-27T09:01:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":600,"output_tokens":250,"reasoning_output_tokens":70,"total_tokens":1750},"last_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":100,"reasoning_output_tokens":20,"total_tokens":600}}}}"#,
+            "\n",
+            // Cumulative counter drop (e.g. compaction/fork): falls back to last_token_usage.
+            r#"{"type":"event_msg","timestamp":"2026-12-27T09:02:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":100,"output_tokens":40,"reasoning_output_tokens":0,"total_tokens":340},"last_token_usage":{"input_tokens":300,"cached_input_tokens":100,"output_tokens":40,"reasoning_output_tokens":0,"total_tokens":340}}}}"#,
+            "\n"
+        );
+        fs::write(&file, content).unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+        let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+
+        let codex = total_for(&cache, UsageProvider::Codex, Some("gpt-5-codex"));
+        assert_eq!(codex.input, 600);
+        assert_eq!(codex.cache_read, 400);
+        assert_eq!(codex.output, 150);
+        assert_eq!(codex.cache_write, 0);
+        assert_eq!(codex.requests, 1);
+
+        let mini = total_for(&cache, UsageProvider::Codex, Some("gpt-5-mini"));
+        assert_eq!(mini.input, 500);
+        assert_eq!(mini.cache_read, 300);
+        assert_eq!(mini.output, 140);
+        assert_eq!(mini.requests, 2);
+    }
+
+    #[test]
+    fn antigravity_counts_planner_and_checkpoint_and_ignores_full_and_chunks() {
+        let tmp = TempDir::new("ag");
+        let logs = tmp
+            .root
+            .join(".gemini/antigravity/brain/conv-1/.system_generated/logs");
+        let chunks = logs.join("chunks/transcript");
+        fs::create_dir_all(&chunks).unwrap();
+
+        fs::write(
+            logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-27T12:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":1000,"output_tokens":200,"cache_read_tokens":0,"status":"CANCELED"}"#,
+                "\n",
+                // Same step_index retried: real separate API call, both counted.
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-27T12:00:10Z","model":"gemini-4-neon-xhigh","input_tokens":100,"output_tokens":300,"cache_read_tokens":900,"status":"DONE"}"#,
+                "\n",
+                // CHECKPOINT compaction call with null model: counted additively.
+                r#"{"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-27T12:01:00Z","model":null,"input_tokens":500,"output_tokens":400,"cache_read_tokens":1000,"status":"DONE"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        // Duplicates in transcript_full.jsonl and chunks/ must be ignored.
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            r#"{"type":"PLANNER_RESPONSE","step_index":9,"created_at":"2026-12-27T12:02:00Z","model":"gemini-4-neon-xhigh","input_tokens":99999,"output_tokens":99999,"cache_read_tokens":0}"#,
+        )
+        .unwrap();
+        fs::write(
+            chunks.join("00000000.jsonl"),
+            r#"{"type":"PLANNER_RESPONSE","step_index":9,"created_at":"2026-12-27T12:02:00Z","model":"gemini-4-neon-xhigh","input_tokens":88888,"output_tokens":88888,"cache_read_tokens":0}"#,
+        )
+        .unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+        let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+
+        let neon = total_for(
+            &cache,
+            UsageProvider::Antigravity,
+            Some("gemini-4-neon-xhigh"),
+        );
+        assert_eq!(neon.input, 1100);
+        assert_eq!(neon.output, 500);
+        assert_eq!(neon.cache_read, 900);
+        assert_eq!(neon.requests, 2);
+
+        let ckpt = total_for(
+            &cache,
+            UsageProvider::Antigravity,
+            Some("antigravity-checkpoint"),
+        );
+        assert_eq!(ckpt.input, 500);
+        assert_eq!(ckpt.output, 400);
+        assert_eq!(ckpt.cache_read, 1000);
+        assert_eq!(ckpt.requests, 1);
+    }
+
+    #[test]
+    fn privacy_cache_keys_use_dev_ino_and_strip_all_content_and_paths() {
+        let tmp = TempDir::new("privacy");
+        let secret_dir = tmp.root.join(".claude/projects/secret-client-folder-999");
+        fs::create_dir_all(&secret_dir).unwrap();
+        let file = secret_dir.join("private-session-file-888.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"assistant","cwd":"/home/alice/secret-client-folder-999","timestamp":"2026-12-27T10:00:00Z","message":{"id":"secret-msg-id-777","model":"claude-opus-5-6","content":[{"type":"text","text":"CONFIDENTIAL_PROMPT_TEXT_123 Bearer sk-secret-token-456 alice@corp.example"}],"usage":{"input_tokens":42,"output_tokens":7,"cache_read_input_tokens":100,"cache_creation_input_tokens":0}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+        let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+
+        let mode = fs::metadata(&cp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(cache.files.len(), 1);
+        let key = cache.files.keys().next().unwrap();
+        assert!(key.contains(':'));
+        assert!(key.bytes().all(|b| b.is_ascii_digit() || b == b':'));
+
+        let raw = fs::read_to_string(&cp).unwrap();
+        for forbidden in [
+            "secret-client-folder-999",
+            "private-session-file-888",
+            "secret-msg-id-777",
+            "CONFIDENTIAL_PROMPT_TEXT_123",
+            "sk-secret-token-456",
+            "alice@corp.example",
+            "/home/alice",
+        ] {
+            assert!(!raw.contains(forbidden), "cache leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn incremental_append_truncation_rotation_malformed_and_symlink_safety() {
+        let tmp = TempDir::new("incr");
+        let proj = tmp.root.join(".claude/projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("log.jsonl");
+        let target_outside = tmp.root.join("outside.jsonl");
+        fs::write(
+            &target_outside,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-12-27T10:00:00Z","message":{"id":"sym","model":"claude-sonnet-5-6","usage":{"input_tokens":77777,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        symlink(&target_outside, proj.join("evil-link.jsonl")).unwrap();
+
+        // Start with 1 good line, 1 malformed line, and 1 incomplete trailing line (no newline).
+        let line1 = r#"{"type":"assistant","timestamp":"2026-12-27T10:00:00Z","message":{"id":"m1","model":"claude-sonnet-5-6","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+        let line2_prefix = r#"{"type":"assistant","timestamp":"2026-12-27T10:00:01Z","message":{"id":"m2","model":"claude-sonnet-5-6","usage":{"input_tokens":20"#;
+        fs::write(&file, format!("{line1}\n{{broken json\n{line2_prefix}")).unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+
+        let c1 = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+        assert_eq!(c1.files.len(), 1); // symlink ignored
+        assert_eq!(c1.stats.malformed_lines, 1);
+        assert_eq!(total_for(&c1, UsageProvider::Claude, None).input, 10);
+
+        // Complete the trailing line.
+        let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+        f.write_all(
+            br#","output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        )
+        .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let c2 = refresh_cache_at(&cp, &lp, &sources, 1001, false).unwrap();
+        assert_eq!(total_for(&c2, UsageProvider::Claude, None).input, 30);
+        assert_eq!(total_for(&c2, UsageProvider::Claude, None).requests, 2);
+        assert_eq!(c2.stats.malformed_lines, 1);
+
+        // Truncate file to a single new record -> resets offset and replaces old counts.
+        fs::write(
+            &file,
+            format!(
+                "{}\n",
+                r#"{"type":"assistant","timestamp":"2026-12-27T10:01:00Z","message":{"id":"m3","model":"claude-sonnet-5-6","usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+            ),
+        )
+        .unwrap();
+        let c3 = refresh_cache_at(&cp, &lp, &sources, 1002, false).unwrap();
+        assert_eq!(total_for(&c3, UsageProvider::Claude, None).input, 7);
+        assert_eq!(total_for(&c3, UsageProvider::Claude, None).requests, 1);
+
+        // Rotate via atomic rename (new inode replaces old inode): old pruned, no double-count.
+        let rotated = proj.join("log.jsonl.new");
+        fs::write(
+            &rotated,
+            format!(
+                "{}\n",
+                r#"{"type":"assistant","timestamp":"2026-12-27T10:02:00Z","message":{"id":"m4","model":"claude-sonnet-5-6","usage":{"input_tokens":15,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#
+            ),
+        )
+        .unwrap();
+        fs::rename(&rotated, &file).unwrap();
+        let c4 = refresh_cache_at(&cp, &lp, &sources, 1003, false).unwrap();
+        assert_eq!(c4.files.len(), 1);
+        assert_eq!(total_for(&c4, UsageProvider::Claude, None).input, 15);
+        assert_eq!(total_for(&c4, UsageProvider::Claude, None).requests, 1);
+    }
+
+    #[test]
+    fn oversized_line_is_skipped_without_failing_scan() {
+        let tmp = TempDir::new("oversized");
+        let proj = tmp.root.join(".claude/projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("big.jsonl");
+        let mut content = "x".repeat(MAX_LINE_BYTES + 128);
+        content.push('\n');
+        content.push_str(
+            r#"{"type":"assistant","timestamp":"2026-12-27T10:00:00Z","message":{"id":"after","model":"claude-haiku-5-5","usage":{"input_tokens":12,"output_tokens":8,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        );
+        content.push('\n');
+        fs::write(&file, content).unwrap();
+
+        let cp = tmp.root.join("data/usage-cache.json");
+        let lp = tmp.root.join("data/usage.lock");
+        let sources = UsageSources::default_for_home(&tmp.root);
+        let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
+        assert_eq!(cache.stats.oversized_lines, 1);
+        assert_eq!(total_for(&cache, UsageProvider::Claude, None).input, 12);
+    }
+}

@@ -11,6 +11,8 @@ mod mcp;
 mod poll;
 mod providers;
 mod state;
+#[allow(dead_code)]
+mod usage;
 mod util;
 
 use config::{Account, Config, Provider};

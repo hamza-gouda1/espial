@@ -259,6 +259,59 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Proleptic Gregorian `(year, month, day)` from days since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// Format a Unix timestamp (seconds) as a UTC `YYYY-MM-DD` date string.
+pub fn utc_date_from_ts(ts: i64) -> String {
+    let (y, m, d) = civil_from_days(ts.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Strictly parse a `YYYY-MM-DD` calendar date to Unix seconds at 00:00:00 UTC.
+#[allow(dead_code)]
+pub fn parse_date_ymd(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let digits = |a: usize, b: usize| -> Option<i64> {
+        let sub = s.get(a..b)?;
+        sub.bytes().all(|c| c.is_ascii_digit()).then_some(())?;
+        sub.parse::<i64>().ok()
+    };
+    let (y, mo, d) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
+    let max_d = days_in_month(y, mo)?;
+    if !(1970..=9999).contains(&y) || !(1..=max_d).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d).saturating_mul(86_400))
+}
+
+/// Midnight UTC (`00:00:00Z`) for the day containing `ts`.
+#[allow(dead_code)]
+pub fn start_of_utc_day(ts: i64) -> i64 {
+    ts.div_euclid(86_400).saturating_mul(86_400)
+}
+
+/// Midnight UTC `days` calendar days before the UTC day containing `now`.
+#[allow(dead_code)]
+pub fn utc_days_ago(now: i64, days: i64) -> i64 {
+    start_of_utc_day(now).saturating_sub(days.saturating_mul(86_400))
+}
+
 pub fn fmt_dur(secs: i64) -> String {
     if secs <= 0 {
         return "now".into();
@@ -394,6 +447,31 @@ mod tests {
         assert_eq!(fmt_dur(37 * 60), "37m");
         assert_eq!(fmt_dur(2 * 3600 + 14 * 60), "2h 14m");
         assert_eq!(fmt_dur(3 * 86_400 + 4 * 3600), "3d 4h");
+    }
+
+    #[test]
+    fn utc_dates_and_civil_roundtrip() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(utc_date_from_ts(0), "1970-01-01");
+        assert_eq!(utc_date_from_ts(86_399), "1970-01-01");
+        assert_eq!(utc_date_from_ts(86_400), "1970-01-02");
+        assert_eq!(parse_date_ymd("1970-01-01"), Some(0));
+        assert_eq!(parse_date_ymd("2024-02-29"), Some(1_709_164_800));
+        assert_eq!(utc_date_from_ts(1_709_164_800), "2024-02-29");
+        assert_eq!(parse_date_ymd("2026-02-29"), None);
+        assert_eq!(parse_date_ymd("2026-02-30"), None);
+        assert_eq!(parse_date_ymd("2026-13-01"), None);
+        assert_eq!(parse_date_ymd("2026-00-10"), None);
+        assert_eq!(parse_date_ymd("2026-1-01"), None);
+        assert_eq!(parse_date_ymd(" 2026-01-01"), None);
+        assert_eq!(parse_date_ymd("2026-01-01Z"), None);
+        assert_eq!(parse_date_ymd("1969-12-31"), None);
+        assert_eq!(start_of_utc_day(86_400 + 3_723), 86_400);
+        assert_eq!(utc_days_ago(10 * 86_400 + 500, 6), 4 * 86_400);
+        assert_eq!(
+            utc_date_from_ts(utc_days_ago(1_709_251_200, 1)),
+            "2024-02-29"
+        );
     }
 
     #[test]
