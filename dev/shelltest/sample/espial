@@ -73,5 +73,11 @@ print(json.dumps({
     "generated_at": N,
     "hidden_count": hidden_count,
     "config": {"interval_secs": 300, "antigravity_pools": ["Gemini"]},
+    "usage_today": {
+        "total_tokens": 4_200_000,
+        "estimated_cost_usd": 4.82,
+        "cache_hit_pct": 94.2,
+        "cost_basis": "api_equivalent_estimate",
+    },
     "accounts": visible,
 }))

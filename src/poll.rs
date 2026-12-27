@@ -237,6 +237,9 @@ pub fn poll_with_options(cfg: &Config, opts: PollOptions<'_>) -> Result<State, S
         }
     }
     st.save()?;
+    if opts.allow_config_mutation && opts.only.is_none() {
+        crate::usage::refresh_default_if_stale(60, now);
+    }
     Ok(st)
 }
 

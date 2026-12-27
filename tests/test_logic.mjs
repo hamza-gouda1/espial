@@ -11,6 +11,8 @@ import {
     fmtAgo,
     fmtBalance,
     fmtDur,
+    fmtTokens,
+    fmtUsdEstimate,
     forecastStatus,
     hasBalance,
     hasCachedQuota,
@@ -26,6 +28,7 @@ import {
     resolveServices,
     selectBestAccount,
     usableResets,
+    usageTodaySummary,
     windowOf,
 } from '../gnome-extension/espial@hamza-gouda/logic.js';
 
@@ -238,5 +241,61 @@ assert.deepEqual(forecastStatus({left_pct: 0, resets_at: now + 600}, now), {kind
 assert.equal(forecastStatus({left_pct: 80, resets_at: now + 9000, window_mins: 300}, now).kind, 'lasts');
 assert.equal(forecastStatus({left_pct: 20, resets_at: now + 9000, window_mins: 300}, now).kind, 'depleting');
 assert.equal(forecastStatus({left_pct: 50, resets_at: now - 10, window_mins: 300}, now).kind, 'unknown');
+
+// Token usage formatting & popover summary
+assert.equal(fmtTokens(0), '0');
+assert.equal(fmtTokens(-5), '0');
+assert.equal(fmtTokens(Number.NaN), '0');
+assert.equal(fmtTokens(Number.POSITIVE_INFINITY), '0');
+assert.equal(fmtTokens(842), '842');
+assert.equal(fmtTokens(1_000), '1.0K');
+assert.equal(fmtTokens(12_540), '12.5K');
+assert.equal(fmtTokens(999_949), '999.9K');
+assert.equal(fmtTokens(999_950), '1.0M');
+assert.equal(fmtTokens(4_200_000), '4.2M');
+assert.equal(fmtTokens(999_950_000), '1.0B');
+assert.equal(fmtTokens(2_150_000_000), '2.1B');
+
+assert.equal(fmtUsdEstimate(null), null);
+assert.equal(fmtUsdEstimate(0), null);
+assert.equal(fmtUsdEstimate(-1), null);
+assert.equal(fmtUsdEstimate(Number.NaN), null);
+assert.equal(fmtUsdEstimate(0.004), '<$0.01');
+assert.equal(fmtUsdEstimate(4.823), '~$4.82');
+
+assert.equal(usageTodaySummary(null), null);
+assert.equal(usageTodaySummary({}), null);
+assert.equal(usageTodaySummary({usage_today: {total_tokens: 0}}), null);
+assert.equal(usageTodaySummary({usage_today: {total_tokens: -10}}), null);
+assert.deepEqual(
+    usageTodaySummary({
+        usage_today: {
+            total_tokens: 4_200_000,
+            estimated_cost_usd: 4.82,
+            cache_hit_pct: 94.2,
+        },
+    }),
+    {label: 'Today: 4.2M tok', detail: '~$4.82 API est. · 94% cache'}
+);
+assert.deepEqual(
+    usageTodaySummary({
+        usage_today: {
+            total_tokens: 150_000,
+            estimated_cost_usd: null,
+            cache_hit_pct: 60,
+        },
+    }),
+    {label: 'Today: 150.0K tok', detail: '60% cache'}
+);
+assert.deepEqual(
+    usageTodaySummary({
+        usage_today: {
+            total_tokens: 900,
+            estimated_cost_usd: 0.002,
+            cache_hit_pct: null,
+        },
+    }),
+    {label: 'Today: 900 tok', detail: '<$0.01 API est.'}
+);
 
 console.log('All Espial extension logic tests passed.');

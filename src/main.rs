@@ -1645,6 +1645,7 @@ fn cmd_daemon(rest: &[String]) -> Result<(), String> {
     let mut last_errors = String::new();
     let mut last_daemon_err = String::new();
     loop {
+        usage::refresh_default_if_stale(60, util::now());
         match Config::load() {
             Ok(mut cfg) => {
                 if let Some(secs) = flag {

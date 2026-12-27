@@ -590,4 +590,13 @@ fn report_cli_formats_periods_pricing_overrides_and_privacy() {
         .unwrap();
     // 0.01*1.0 + 0.005*5.0 + 0.02*0.1 = 0.037
     assert!((neon2["estimated_cost_usd"].as_f64().unwrap() - 0.037).abs() < 1e-4);
+
+    // `espial --cached --json` exposes compact `usage_today` summary from cached stats.
+    let status_json = run_espial(&env, &["--cached", "--json"]);
+    assert!(status_json.status.success());
+    let sv: Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    let ut = &sv["usage_today"];
+    assert_eq!(ut["date"], today);
+    assert_eq!(ut["cost_basis"], "api_equivalent_estimate");
+    assert_eq!(ut["total_tokens"], 1_050_000 + 110_000 + 38_000);
 }

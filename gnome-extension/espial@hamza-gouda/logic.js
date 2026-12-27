@@ -186,6 +186,43 @@ export function selectBestAccount(accounts) {
     );
 }
 
+/** Compact token count: "842", "12.5K", "1.4M", "2.1B". */
+export function fmtTokens(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0)
+        return '0';
+    if (n < 1000)
+        return String(Math.round(n));
+    if (n < 999_950)
+        return `${(n / 1000).toFixed(1)}K`;
+    if (n < 999_950_000)
+        return `${(n / 1_000_000).toFixed(1)}M`;
+    return `${(n / 1_000_000_000).toFixed(1)}B`;
+}
+
+/** Compact API-equivalent USD estimate: "~$4.82", "<$0.01", or null. */
+export function fmtUsdEstimate(usd) {
+    if (typeof usd !== 'number' || !Number.isFinite(usd) || usd <= 0)
+        return null;
+    if (usd < 0.01)
+        return '<$0.01';
+    return `~$${usd.toFixed(2)}`;
+}
+
+/** Compact popover summary line built from cached `data.usage_today`. */
+export function usageTodaySummary(data) {
+    const ut = data?.usage_today;
+    if (!ut || typeof ut.total_tokens !== 'number' || !Number.isFinite(ut.total_tokens) || ut.total_tokens <= 0)
+        return null;
+    const label = `Today: ${fmtTokens(ut.total_tokens)} tok`;
+    const parts = [];
+    const cost = fmtUsdEstimate(ut.estimated_cost_usd);
+    if (cost)
+        parts.push(`${cost} API est.`);
+    if (typeof ut.cache_hit_pct === 'number' && Number.isFinite(ut.cache_hit_pct))
+        parts.push(`${Math.round(ut.cache_hit_pct)}% cache`);
+    return {label, detail: parts.join(' · ')};
+}
+
 /** Even-pace fraction remaining as % left. */
 export function evenPace(w, now) {
     if (!w.resets_at || !w.window_mins)

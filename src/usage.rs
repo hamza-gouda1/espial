@@ -376,7 +376,6 @@ pub fn refresh_default(now: i64) -> Result<UsageCache, String> {
     refresh_cache_at(&cache_path(), &lock_path(), &sources, now, false)
 }
 
-#[allow(dead_code)]
 pub fn refresh_default_if_stale(min_age_secs: i64, now: i64) {
     let cp = cache_path();
     if let Some(existing) = load_cache_readonly(&cp) {
@@ -1335,7 +1334,6 @@ pub fn report_to_json(
     obj
 }
 
-#[allow(dead_code)]
 pub fn today_summary_from_cache(
     cache: &UsageCache,
     pricing: &PricingTable,

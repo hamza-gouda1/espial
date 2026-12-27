@@ -20,13 +20,14 @@ codex    antigravity   claude     zai / or   deepseek / kimi / custom
    └──────────┴───────────┴──────────┴──────────┘
                           │
                           ▼  atomic 0600 write (tmp + fsync + rename)
-         ~/.local/share/espial/{state.json, history.jsonl}
+         ~/.local/share/espial/{state.json, history.jsonl, usage-cache.json}
                           │
             Gio.FileMonitor (event-driven)
                           ▼
    espial --json --cached --all  ──▶  GNOME Shell Extension (extension.js + logic.js)
                                  ──▶  GTK 4 / Libadwaita Preferences (prefs.js)
-   espial mcp (stdio JSON-RPC)   ──▶  MCP Clients (4 read-only tools, 2 resources)
+   espial report (CLI)           ──▶  Table / JSON / CSV / Markdown usage reports
+   espial mcp (stdio JSON-RPC)   ──▶  MCP Clients (5 read-only tools, 2 resources)
 ```
 
 ## Design constraints
@@ -41,8 +42,10 @@ codex    antigravity   claude     zai / or   deepseek / kimi / custom
 
 | Module | Responsibility |
 |---|---|
-| [`src/main.rs`](../src/main.rs) | Crate-level `#![forbid(unsafe_code)]`, CLI dispatch (`status`, `add`, `login`, `recommend`, `list`, `rename`, `hide`, `show`, `remove`, `config`, `doctor`, `daemon`, `service`, `mcp`), `--` separator, and subcommand help |
-| [`src/mcp.rs`](../src/mcp.rs) | Security-hardened stdio MCP server (`get_quota`, `recommend_account`, `get_alerts`, `get_quota_history`, resources, monotonic rate limiter & cooldown, bounded framing, ANSI/OSC/bidi/secret sanitizer, `0600` audit log) |
+| [`src/main.rs`](../src/main.rs) | Crate-level `#![forbid(unsafe_code)]`, CLI dispatch (`status`, `add`, `login`, `recommend`, `report`, `list`, `rename`, `hide`, `show`, `remove`, `config`, `doctor`, `daemon`, `service`, `mcp`), `--` separator, and subcommand help |
+| [`src/mcp.rs`](../src/mcp.rs) | Security-hardened stdio MCP server (`get_quota`, `recommend_account`, `get_alerts`, `get_quota_history`, `get_usage_report`, resources, monotonic rate limiter & cooldown, bounded framing, ANSI/OSC/bidi/secret sanitizer, `0600` audit log) |
+| [`src/usage.rs`](../src/usage.rs) | Privacy-first local token counter and incremental `dev:ino`-keyed cache (`~/.local/share/espial/usage-cache.json`, `0600`): Claude Code & Antigravity verified on disk (additive `CHECKPOINT` calls); Codex CLI from upstream `openai/codex` rollout schema (tested on synthetic fixtures, not verified against live Codex files on this machine) |
+| [`src/pricing.rs`](../src/pricing.rs) | Built-in public API list prices per 1M tokens and optional validated `~/.config/espial/pricing.json` overrides (`api_equivalent_estimate`, never billed cost; internal Antigravity model IDs unpriced unless overridden) |
 | [`src/config.rs`](../src/config.rs) | `~/.config/espial/config.json` persistence under `config.lock` (`Config::with_lock` / `Config::load_readonly`), optional `region` and `custom` endpoint fields, shared Codex detection, and Antigravity account memory |
 | [`src/state.rs`](../src/state.rs) | `Window`, `Perk`, `Balance`, `Snapshot`, and `AccountState` models (`State::try_load` with `.corrupt` backup) in `~/.local/share/espial/state.json`; pool headroom & budget fallback projection |
 | [`src/poll.rs`](../src/poll.rs) | File-locked `poll()` (`PollOptions`), `std::thread::scope` fan-out, adaptive busy intervals, backoff, and bounded `history.jsonl` delta compaction (including balance changes) |
@@ -88,6 +91,8 @@ codex    antigravity   claude     zai / or   deepseek / kimi / custom
 - **Read-only shared logins:** Accounts marked `shared = true` (such as an existing `~/.codex` desktop login) are never refreshed or modified by Espial.
 - **Keyring secrets & redirect safety:** API keys (Z.ai, OpenRouter, DeepSeek, Kimi, and custom endpoints) are stored in GNOME Keyring via `secret-tool` (`service=espial`, `account=<id>`) and never written to `config.json` or `state.json`. Key-authenticated HTTPS adapters and `custom` disable redirects (`max_redirects(0)`), cap response bodies at `1 MiB`, and scrub exact secret values from error messages.
 - **Atomic private writes & sanitized outputs:** `util::write_private` writes to a sibling temporary file with mode `0600`, calls `sync_all()`, and atomically renames over the target. `history.jsonl` and `--json` stdout omit emails and tokens; display paths mask email addresses via `util::mask_email`.
+- **Privacy-first local token usage cache:** `src/usage.rs` deserializes local JSONL logs through narrow typed structs that read strictly numeric token counts, timestamps, event types, sanitized model names, and FNV-1a-hashed Claude message IDs for multi-block deduplication. Prompt text, chat contents, tool outputs, file paths, project/folder names, and credentials are never stored, cached, logged, or emitted. `usage-cache.json` (`0600`, capped at `16 MiB`) keys entries solely by `<dev>:<ino>`, skips symlinks, tracks incremental byte offsets (resetting on truncation and pruning on rotation), and is read strictly read-only by `espial mcp` and `espial --cached --json`.
+  - **Local provider log verification status:** Claude Code (`~/.claude/projects/**/*.jsonl`) and Antigravity (`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` and `~/.gemini/antigravity-cli/brain/.../transcript.jsonl`, where `CHECKPOINT` records are verified distinct compaction calls that add to `PLANNER_RESPONSE` counts) were verified against files on disk. Codex CLI (`~/.codex/sessions/**/*.jsonl` and `archived_sessions/**/*.jsonl`) is implemented from the upstream `openai/codex` rollout schema (`event_msg`/`token_count` using `total_token_usage` deltas and `last_token_usage` dedup + `turn_context` model), tested on synthetic fixtures, and **not verified against live Codex files on this machine**.
 - **Hardened systemd unit:** `systemd/espial.service` (kept in sync with `espial service` by a Rust unit test) runs at `Nice=10` with `NoNewPrivileges=yes`.
 
 ## UI separation & testing strategy

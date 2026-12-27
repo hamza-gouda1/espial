@@ -3,8 +3,10 @@
 //! Terminal table, account list and JSON output (the JSON feeds the top-bar GUI).
 
 use crate::config::{Account, Config, Provider};
+use crate::pricing::PricingTable;
 use crate::providers::{AuthKind, REGISTRY};
 use crate::state::{AccountState, Perk, PerkKind, Snapshot, State, Window};
+use crate::usage;
 use crate::util;
 use serde_json::{json, Value};
 use std::io::IsTerminal;
@@ -563,6 +565,10 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
             })
         })
         .collect();
+    let usage_today = usage::load_cache_readonly(&usage::cache_path()).and_then(|cache| {
+        let pricing = PricingTable::load_or_default();
+        usage::today_summary_from_cache(&cache, &pricing, now)
+    });
     json!({
         "generated_at": now,
         "hidden_count": hidden_count(cfg, st),
@@ -571,6 +577,7 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
             "interval_secs": cfg.interval_secs,
             "antigravity_pools": cfg.antigravity_pools,
         },
+        "usage_today": usage_today,
         "accounts": accounts,
     })
 }

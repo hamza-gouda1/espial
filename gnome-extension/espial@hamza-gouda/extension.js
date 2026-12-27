@@ -43,6 +43,7 @@ import {
     resolveServices,
     selectBestAccount,
     usableResets,
+    usageTodaySummary,
     windowOf,
 } from './logic.js';
 
@@ -357,7 +358,7 @@ class QuotaIndicator extends PanelMenu.Button {
                     if (ev === Gio.FileMonitorEvent.ATTRIBUTE_CHANGED)
                         return;
                     const name = f?.get_basename() ?? '';
-                    if (name !== 'config.json' && name !== 'state.json')
+                    if (name !== 'config.json' && name !== 'state.json' && name !== 'usage-cache.json')
                         return;
                     this._scheduleMonitorRefresh();
                 });
@@ -978,6 +979,7 @@ class QuotaIndicator extends PanelMenu.Button {
         }
 
         const services = resolveServices(this._data);
+        this._addUsageTodayStrip(body);
         this._addAdviceBanner(body, visible, services);
         this._addResetsBanner(body, visible, now);
 
@@ -993,6 +995,18 @@ class QuotaIndicator extends PanelMenu.Button {
             );
             body.add_child(this._buildProviderCard(s, mine, now, services));
         }
+    }
+
+    /** Compact single-line cached token summary ("Today: X.XM tok"). */
+    _addUsageTodayStrip(body) {
+        const summary = usageTodaySummary(this._data);
+        if (!summary)
+            return;
+        const strip = new St.BoxLayout({style_class: 'esp-usage-strip', y_align: CENTER});
+        strip.add_child(label(summary.label, 'esp-tiny esp-semi esp-muted', {x_expand: true}));
+        if (summary.detail)
+            strip.add_child(label(summary.detail, 'esp-tiny esp-subtle'));
+        body.add_child(strip);
     }
 
     /** Switch suggestion banner: only when a multi-account service has a clearly roomier option. */

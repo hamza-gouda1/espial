@@ -206,6 +206,13 @@
   spacing: 8px;
 }
 
+.esp-usage-strip {
+  border-radius: 9px;
+  padding: 6px 11px;
+  spacing: 8px;
+  font-feature-settings: "tnum";
+}
+
 /* ---- Expandable Details Drawer ---- */
 .esp-details {
   border-radius: 10px;
@@ -381,6 +388,11 @@
   margin: 0 4px;
 }
 
+.esp-dark .esp-usage-strip {
+  background-color: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
 .esp-dark .esp-icon-btn:hover,
 .esp-dark .esp-icon-btn:focus,
 .esp-dark .esp-footer-btn:hover,
@@ -528,6 +540,11 @@
   background-color: rgba(192, 28, 40, 0.08);
   border: 1px solid rgba(192, 28, 40, 0.24);
   margin: 0 4px;
+}
+
+.esp-light .esp-usage-strip {
+  background-color: rgba(0, 0, 0, 0.03);
+  border: 1px solid rgba(0, 0, 0, 0.07);
 }
 
 .esp-light .esp-icon-btn:hover,
