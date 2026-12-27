@@ -9,6 +9,8 @@ mod display;
 mod keyring;
 mod mcp;
 mod poll;
+#[allow(dead_code)]
+mod pricing;
 mod providers;
 mod state;
 #[allow(dead_code)]
