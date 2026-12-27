@@ -56,7 +56,7 @@ fn run_espial(env: &TempEnv, args: &[&str]) -> std::process::Output {
 fn subcommand_help_and_flag_validation() {
     let env = TempEnv::new("flags");
 
-    for sub in ["add", "doctor", "mcp", "config", "service"] {
+    for sub in ["add", "doctor", "mcp", "config", "service", "report"] {
         let out = run_espial(&env, &[sub, "--help"]);
         assert!(out.status.success(), "{sub} --help failed");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -372,4 +372,222 @@ fn multi_provider_balance_recommend_and_custom_validation() {
         .unwrap()
         .iter()
         .any(|c| c["name"] == "custom" && c["status"] == "fail"));
+}
+
+fn utc_today_ymd() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[test]
+fn report_cli_formats_periods_pricing_overrides_and_privacy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TempEnv::new("report");
+    let today = utc_today_ymd();
+
+    // Claude fixture with duplicate message.id blocks and secret prompt/folder name.
+    let claude_dir = env.home.join(".claude/projects/secret-client-proj-42");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join("sess.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"assistant","cwd":"/home/x/secret-client-proj-42","timestamp":"{d}T10:00:00Z","message":{{"id":"m1","model":"claude-sonnet-5-6","content":[{{"type":"text","text":"SECRET_PROMPT_XYZ Bearer sk-secret-999 alice@example.com"}}],"usage":{{"input_tokens":100000,"output_tokens":50000,"cache_read_input_tokens":900000,"cache_creation_input_tokens":0}}}}}}"#,
+                "\n",
+                r#"{{"type":"assistant","timestamp":"{d}T10:00:02Z","message":{{"id":"m1","model":"claude-sonnet-5-6","usage":{{"input_tokens":100000,"output_tokens":50000,"cache_read_input_tokens":900000,"cache_creation_input_tokens":0}}}}}}"#,
+                "\n"
+            ),
+            d = today
+        ),
+    )
+    .unwrap();
+
+    // Codex fixture with rate-limit rebroadcast.
+    let codex_dir = env.home.join(".codex/sessions/2026/12/28");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("rollout.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"turn_context","timestamp":"{d}T09:00:00Z","payload":{{"model":"gpt-5-codex"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"{d}T09:00:05Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":110000}},"last_token_usage":{{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":110000}}}}}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"{d}T09:00:06Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":110000}},"last_token_usage":{{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000,"reasoning_output_tokens":2000,"total_tokens":110000}}}}}}}}"#,
+                "\n"
+            ),
+            d = today
+        ),
+    )
+    .unwrap();
+
+    // Antigravity fixture with unpriced internal model + CHECKPOINT compaction call.
+    let ag_dir = env
+        .home
+        .join(".gemini/antigravity/brain/conv-1/.system_generated/logs");
+    fs::create_dir_all(&ag_dir).unwrap();
+    fs::write(
+        ag_dir.join("transcript.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"{d}T11:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"output_tokens":5000,"cache_read_tokens":20000}}"#,
+                "\n",
+                r#"{{"type":"CHECKPOINT","step_index":2,"created_at":"{d}T11:05:00Z","model":null,"input_tokens":2000,"output_tokens":1000,"cache_read_tokens":0}}"#,
+                "\n"
+            ),
+            d = today
+        ),
+    )
+    .unwrap();
+
+    // Invalid flag combinations fail cleanly.
+    for bad in [
+        &["report", "--today", "--week"][..],
+        &["report", "--since", "2026-02-30"][..],
+        &["report", "--by", "bogus"][..],
+        &["report", "--format", "xml"][..],
+        &["report", "--provider", "openai"][..],
+    ] {
+        assert!(
+            !run_espial(&env, bad).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+
+    // --cached before any scan reports cache_present: false and writes no cache file.
+    let cache_path = env.data_home.join("espial/usage-cache.json");
+    let pre = run_espial(&env, &["report", "--cached", "--today", "--format", "json"]);
+    assert!(pre.status.success());
+    let pre_v: Value = serde_json::from_slice(&pre.stdout).unwrap();
+    assert_eq!(pre_v["cache_present"], false);
+    assert!(!cache_path.exists());
+
+    // Live scan builds 0600 dev:ino cache and strips secrets/paths.
+    let j_out = run_espial(
+        &env,
+        &["report", "--today", "--by", "model", "--format", "json"],
+    );
+    assert!(
+        j_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&j_out.stderr)
+    );
+    let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let raw_cache = fs::read_to_string(&cache_path).unwrap();
+    for forbidden in [
+        "secret-client-proj-42",
+        "SECRET_PROMPT_XYZ",
+        "sk-secret-999",
+        "alice@example.com",
+        "sess.jsonl",
+    ] {
+        assert!(!raw_cache.contains(forbidden), "cache leaked {forbidden}");
+    }
+
+    let jv: Value = serde_json::from_slice(&j_out.stdout).unwrap();
+    assert_eq!(jv["cost_basis"], "api_equivalent_estimate");
+    assert!(jv["cost_disclaimer"]
+        .as_str()
+        .unwrap()
+        .contains("API-equivalent estimate"));
+    let rows = jv["rows"].as_array().unwrap();
+    let claude = rows
+        .iter()
+        .find(|r| r["key"] == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(claude["input_tokens"], 100_000);
+    assert_eq!(claude["output_tokens"], 50_000);
+    assert_eq!(claude["cache_read_tokens"], 900_000);
+    assert_eq!(claude["requests"], 1);
+    assert_eq!(claude["cache_hit_pct"], 90.0);
+    // claude-sonnet-5-6: 0.1*2 + 0.05*10 + 0.9*0.1 = 0.79
+    assert!((claude["estimated_cost_usd"].as_f64().unwrap() - 0.79).abs() < 1e-4);
+
+    let neon = rows
+        .iter()
+        .find(|r| r["key"] == "gemini-4-neon-xhigh")
+        .unwrap();
+    assert_eq!(neon["estimated_cost_usd"], Value::Null);
+    assert_eq!(neon["unpriced_tokens"], 35_000);
+    let ckpt = rows
+        .iter()
+        .find(|r| r["key"] == "antigravity-checkpoint")
+        .unwrap();
+    assert_eq!(ckpt["unpriced_tokens"], 3_000);
+    assert_eq!(jv["totals"]["unpriced_tokens"], 38_000);
+
+    // Table, CSV, and Markdown formats all render cleanly with disclaimer.
+    let tbl = run_espial(
+        &env,
+        &["report", "--week", "--by", "model", "--format", "table"],
+    );
+    assert!(tbl.status.success());
+    let tbl_s = String::from_utf8(tbl.stdout).unwrap();
+    assert!(tbl_s.contains("API-equivalent estimate"));
+    assert!(tbl_s.contains("claude-sonnet-5-6"));
+    assert!(tbl_s.contains("gemini-4-neon-xhigh"));
+    assert!(tbl_s.contains("—"));
+
+    let csv = run_espial(
+        &env,
+        &[
+            "report", "--since", &today, "--by", "provider", "--format", "csv",
+        ],
+    );
+    assert!(csv.status.success());
+    let csv_s = String::from_utf8(csv.stdout).unwrap();
+    assert!(csv_s.starts_with("key,input_tokens,output_tokens,"));
+    assert!(csv_s.contains("api_equivalent_estimate"));
+    assert!(csv_s.contains("claude,"));
+    assert!(csv_s.contains("codex,"));
+    assert!(csv_s.contains("antigravity,"));
+
+    let md = run_espial(
+        &env,
+        &["report", "--month", "--by", "model", "--format", "md"],
+    );
+    assert!(md.status.success());
+    let md_s = String::from_utf8(md.stdout).unwrap();
+    assert!(md_s.contains("| Model |"));
+    assert!(md_s.contains("**Total**"));
+    assert!(md_s.contains("API-equivalent estimate"));
+
+    // Add pricing override -> previously unpriced internal models become priced!
+    fs::write(
+        env.config_home.join("espial/pricing.json"),
+        r#"{"models":{"gemini-4-neon-xhigh":{"input_per_mtok":1.0,"output_per_mtok":5.0,"cache_read_per_mtok":0.1},"antigravity-checkpoint":{"input_per_mtok":1.0,"output_per_mtok":1.0}}}"#,
+    )
+    .unwrap();
+    let j2 = run_espial(
+        &env,
+        &[
+            "report", "--cached", "--today", "--by", "model", "--format", "json",
+        ],
+    );
+    assert!(j2.status.success());
+    let jv2: Value = serde_json::from_slice(&j2.stdout).unwrap();
+    assert_eq!(jv2["totals"]["unpriced_tokens"], 0);
+    let neon2 = jv2["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "gemini-4-neon-xhigh")
+        .unwrap();
+    // 0.01*1.0 + 0.005*5.0 + 0.02*0.1 = 0.037
+    assert!((neon2["estimated_cost_usd"].as_f64().unwrap() - 0.037).abs() < 1e-4);
 }

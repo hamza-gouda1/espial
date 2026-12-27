@@ -281,7 +281,6 @@ pub fn utc_date_from_ts(ts: i64) -> String {
 }
 
 /// Strictly parse a `YYYY-MM-DD` calendar date to Unix seconds at 00:00:00 UTC.
-#[allow(dead_code)]
 pub fn parse_date_ymd(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -301,13 +300,11 @@ pub fn parse_date_ymd(s: &str) -> Option<i64> {
 }
 
 /// Midnight UTC (`00:00:00Z`) for the day containing `ts`.
-#[allow(dead_code)]
 pub fn start_of_utc_day(ts: i64) -> i64 {
     ts.div_euclid(86_400).saturating_mul(86_400)
 }
 
 /// Midnight UTC `days` calendar days before the UTC day containing `now`.
-#[allow(dead_code)]
 pub fn utc_days_ago(now: i64, days: i64) -> i64 {
     start_of_utc_day(now).saturating_sub(days.saturating_mul(86_400))
 }

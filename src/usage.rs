@@ -17,8 +17,10 @@
 //! in `~/.local/share/espial/usage-cache.json` (`0600`) are keyed strictly by
 //! `"<dev>:<ino>"`.
 
+use crate::pricing::{self, PricingTable};
 use crate::util;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -44,27 +46,11 @@ pub enum UsageProvider {
 }
 
 impl UsageProvider {
-    pub const fn all() -> [UsageProvider; 3] {
-        [
-            UsageProvider::Claude,
-            UsageProvider::Codex,
-            UsageProvider::Antigravity,
-        ]
-    }
-
     pub const fn name(self) -> &'static str {
         match self {
             UsageProvider::Claude => "claude",
             UsageProvider::Codex => "codex",
             UsageProvider::Antigravity => "antigravity",
-        }
-    }
-
-    pub const fn title(self) -> &'static str {
-        match self {
-            UsageProvider::Claude => "Claude Code",
-            UsageProvider::Codex => "Codex CLI",
-            UsageProvider::Antigravity => "Antigravity",
         }
     }
 
@@ -390,6 +376,7 @@ pub fn refresh_default(now: i64) -> Result<UsageCache, String> {
     refresh_cache_at(&cache_path(), &lock_path(), &sources, now, false)
 }
 
+#[allow(dead_code)]
 pub fn refresh_default_if_stale(min_age_secs: i64, now: i64) {
     let cp = cache_path();
     if let Some(existing) = load_cache_readonly(&cp) {
@@ -1096,6 +1083,290 @@ fn parse_antigravity_line(line: &str, entry: &mut CachedFile) -> bool {
     let date = util::utc_date_from_ts(ts);
     entry.add_to_bucket(&date, &model, counts);
     true
+}
+
+// ---------------------------------------------------------------- Reporting & aggregation
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportPeriod {
+    Today,
+    Week,
+    Month,
+    Since(i64),
+}
+
+impl ReportPeriod {
+    pub fn resolve(self, now: i64) -> (&'static str, String, String) {
+        let until = util::utc_date_from_ts(now);
+        match self {
+            ReportPeriod::Today => ("today", until.clone(), until),
+            ReportPeriod::Week => (
+                "week",
+                util::utc_date_from_ts(util::utc_days_ago(now, 6)),
+                until,
+            ),
+            ReportPeriod::Month => (
+                "month",
+                util::utc_date_from_ts(util::utc_days_ago(now, 29)),
+                until,
+            ),
+            ReportPeriod::Since(ts) => ("since", util::utc_date_from_ts(ts), until),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupBy {
+    Day,
+    Model,
+    Provider,
+}
+
+impl GroupBy {
+    pub const fn name(self) -> &'static str {
+        match self {
+            GroupBy::Day => "day",
+            GroupBy::Model => "model",
+            GroupBy::Provider => "provider",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day" | "date" => Some(GroupBy::Day),
+            "model" => Some(GroupBy::Model),
+            "provider" => Some(GroupBy::Provider),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RowAccum {
+    counts: TokenCounts,
+    priced_cost_usd: f64,
+    has_priced: bool,
+    unpriced_tokens: u64,
+}
+
+impl RowAccum {
+    fn add(&mut self, counts: TokenCounts, est_cost: Option<f64>) {
+        self.counts.add_assign(counts);
+        match est_cost {
+            Some(c) if c.is_finite() => {
+                self.priced_cost_usd += c;
+                self.has_priced = true;
+            }
+            _ => {
+                self.unpriced_tokens = self.unpriced_tokens.saturating_add(counts.total());
+            }
+        }
+    }
+
+    fn into_row(self, key: String) -> ReportRow {
+        let est = self
+            .has_priced
+            .then_some((self.priced_cost_usd * 10_000.0).round() / 10_000.0);
+        ReportRow {
+            key,
+            counts: self.counts,
+            estimated_cost_usd: est,
+            unpriced_tokens: self.unpriced_tokens,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReportRow {
+    pub key: String,
+    pub counts: TokenCounts,
+    pub estimated_cost_usd: Option<f64>,
+    pub unpriced_tokens: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsageReport {
+    pub generated_at: i64,
+    pub cache_present: bool,
+    pub cache_updated_at: Option<i64>,
+    pub period_kind: &'static str,
+    pub since: String,
+    pub until: String,
+    pub group_by: GroupBy,
+    pub provider_filter: Option<UsageProvider>,
+    pub files_by_provider: BTreeMap<UsageProvider, usize>,
+    pub totals: ReportRow,
+    pub rows: Vec<ReportRow>,
+}
+
+pub fn build_report(
+    cache: Option<&UsageCache>,
+    pricing: &PricingTable,
+    period: ReportPeriod,
+    group_by: GroupBy,
+    provider_filter: Option<UsageProvider>,
+    now: i64,
+) -> UsageReport {
+    let (period_kind, since, until) = period.resolve(now);
+    let mut files_by_provider: BTreeMap<UsageProvider, usize> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, RowAccum> = BTreeMap::new();
+    let mut total_acc = RowAccum::default();
+
+    if let Some(cache) = cache {
+        for f in cache.files.values() {
+            if provider_filter.is_some_and(|p| f.provider != p) {
+                continue;
+            }
+            *files_by_provider.entry(f.provider).or_insert(0) += 1;
+            for b in &f.buckets {
+                if b.date < since || b.date > until {
+                    continue;
+                }
+                let est = pricing.estimate_cost(&b.model, &b.counts);
+                let key = match group_by {
+                    GroupBy::Day => b.date.clone(),
+                    GroupBy::Model => b.model.clone(),
+                    GroupBy::Provider => f.provider.name().to_string(),
+                };
+                grouped.entry(key).or_default().add(b.counts, est);
+                total_acc.add(b.counts, est);
+            }
+        }
+    }
+
+    let mut rows: Vec<ReportRow> = grouped
+        .into_iter()
+        .map(|(k, acc)| acc.into_row(k))
+        .collect();
+    match group_by {
+        GroupBy::Day => rows.sort_by(|a, b| a.key.cmp(&b.key)),
+        GroupBy::Model | GroupBy::Provider => rows.sort_by(|a, b| {
+            b.counts
+                .total()
+                .cmp(&a.counts.total())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+    }
+
+    UsageReport {
+        generated_at: now,
+        cache_present: cache.is_some(),
+        cache_updated_at: cache.map(|c| c.updated_at),
+        period_kind,
+        since,
+        until,
+        group_by,
+        provider_filter,
+        files_by_provider,
+        totals: total_acc.into_row("total".to_string()),
+        rows,
+    }
+}
+
+pub fn round_pct_1(ratio: Option<f64>) -> Option<f64> {
+    ratio.map(|r| (r * 1000.0).round() / 10.0)
+}
+
+pub fn report_to_json(
+    report: &UsageReport,
+    row_limit: Option<usize>,
+    sanitize_key: fn(&str) -> String,
+) -> Value {
+    let total_rows = report.rows.len();
+    let truncated = row_limit.is_some_and(|lim| total_rows > lim);
+    let shown_rows = match row_limit {
+        Some(lim) => &report.rows[..total_rows.min(lim)],
+        None => &report.rows[..],
+    };
+    let rows_json: Vec<Value> = shown_rows
+        .iter()
+        .map(|r| {
+            json!({
+                "key": sanitize_key(&r.key),
+                "input_tokens": r.counts.input,
+                "output_tokens": r.counts.output,
+                "cache_read_tokens": r.counts.cache_read,
+                "cache_write_tokens": r.counts.cache_write,
+                "total_tokens": r.counts.total(),
+                "requests": r.counts.requests,
+                "cache_hit_pct": round_pct_1(r.counts.cache_hit_ratio()),
+                "estimated_cost_usd": r.estimated_cost_usd,
+                "unpriced_tokens": r.unpriced_tokens,
+            })
+        })
+        .collect();
+    let files_map: BTreeMap<&str, usize> = report
+        .files_by_provider
+        .iter()
+        .map(|(p, n)| (p.name(), *n))
+        .collect();
+    let mut obj = json!({
+        "generated_at": report.generated_at,
+        "cache_present": report.cache_present,
+        "cache_updated_at": report.cache_updated_at,
+        "period": report.period_kind,
+        "since": report.since,
+        "until": report.until,
+        "group_by": report.group_by.name(),
+        "provider_filter": report.provider_filter.map(UsageProvider::name),
+        "cost_basis": pricing::COST_BASIS,
+        "cost_disclaimer": pricing::COST_DISCLAIMER,
+        "files_by_provider": files_map,
+        "truncated": truncated,
+        "total_rows": total_rows,
+        "totals": {
+            "input_tokens": report.totals.counts.input,
+            "output_tokens": report.totals.counts.output,
+            "cache_read_tokens": report.totals.counts.cache_read,
+            "cache_write_tokens": report.totals.counts.cache_write,
+            "total_tokens": report.totals.counts.total(),
+            "requests": report.totals.counts.requests,
+            "cache_hit_pct": round_pct_1(report.totals.counts.cache_hit_ratio()),
+            "estimated_cost_usd": report.totals.estimated_cost_usd,
+            "unpriced_tokens": report.totals.unpriced_tokens,
+        },
+        "rows": rows_json,
+    });
+    if row_limit.is_none() {
+        if let Some(m) = obj.as_object_mut() {
+            m.remove("truncated");
+        }
+    }
+    obj
+}
+
+#[allow(dead_code)]
+pub fn today_summary_from_cache(
+    cache: &UsageCache,
+    pricing: &PricingTable,
+    now: i64,
+) -> Option<Value> {
+    let report = build_report(
+        Some(cache),
+        pricing,
+        ReportPeriod::Today,
+        GroupBy::Day,
+        None,
+        now,
+    );
+    let total = report.totals.counts.total();
+    if total == 0 {
+        return None;
+    }
+    Some(json!({
+        "date": report.since,
+        "total_tokens": total,
+        "input_tokens": report.totals.counts.input,
+        "output_tokens": report.totals.counts.output,
+        "cache_read_tokens": report.totals.counts.cache_read,
+        "cache_write_tokens": report.totals.counts.cache_write,
+        "requests": report.totals.counts.requests,
+        "cache_hit_pct": round_pct_1(report.totals.counts.cache_hit_ratio()),
+        "estimated_cost_usd": report.totals.estimated_cost_usd,
+        "unpriced_tokens": report.totals.unpriced_tokens,
+        "cost_basis": pricing::COST_BASIS,
+        "updated_at": report.cache_updated_at,
+    }))
 }
 
 #[cfg(test)]

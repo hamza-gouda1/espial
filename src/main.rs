@@ -9,15 +9,14 @@ mod display;
 mod keyring;
 mod mcp;
 mod poll;
-#[allow(dead_code)]
 mod pricing;
 mod providers;
 mod state;
-#[allow(dead_code)]
 mod usage;
 mod util;
 
 use config::{Account, Config, Provider};
+use pricing::PricingTable;
 use providers::custom::{self, CustomConfig, CustomExtract};
 use providers::{antigravity, claude, codex, AuthKind, REGISTRY};
 use serde_json::{json, Value};
@@ -27,6 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+use usage::{GroupBy, ReportPeriod, UsageProvider, UsageReport};
 
 const HELP: &str = "\
 espial - live quota monitor for every AI subscription account at once
@@ -50,6 +50,10 @@ USAGE
                              sign an account in again (after it expired)
   espial recommend [--provider <id>] [--json]
                              rank usable accounts by remaining quota or balance
+  espial report [--today|--week|--month|--since YYYY-MM-DD]
+                [--by day|model|provider] [--format table|json|csv|md]
+                [--provider claude|codex|antigravity] [--cached]
+                             local token usage & API-equivalent cost estimate
   espial list                accounts and where their logins live
   espial rename <id> \"New label\"
   espial hide <id|service>   hide an account or service (e.g. glm) from display & polling
@@ -117,6 +121,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "add" => cmd_add(rest),
         "login" => cmd_login(rest),
         "recommend" => cmd_recommend(rest),
+        "report" => cmd_report(rest),
         "list" | "ls" => cmd_list(rest),
         "rename" => cmd_rename(rest),
         "hide" => cmd_visibility(rest, true),
@@ -738,6 +743,316 @@ fn cmd_recommend(rest: &[String]) -> Result<(), String> {
             r.view.acc.label,
             r.view.acc.provider.name()
         );
+    }
+    Ok(())
+}
+
+fn fmt_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn fmt_cost_cell(est: Option<f64>) -> String {
+    match est {
+        Some(v) if v > 0.0 && v < 0.01 => "<$0.01".into(),
+        Some(v) => format!("${v:.2}"),
+        None => "—".into(),
+    }
+}
+
+fn fmt_hit_cell(ratio: Option<f64>) -> String {
+    match ratio {
+        Some(r) => format!("{:.1}%", r * 100.0),
+        None => "—".into(),
+    }
+}
+
+fn pad_left(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(w - n))
+    }
+}
+
+fn pad_right(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - n))
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn render_report_table(report: &UsageReport) {
+    let heading = match report.group_by {
+        GroupBy::Day => "DAY",
+        GroupBy::Model => "MODEL",
+        GroupBy::Provider => "PROVIDER",
+    };
+    let kw = report
+        .rows
+        .iter()
+        .map(|r| r.key.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(heading.len())
+        .max(5);
+
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    let bold = |s: &str| {
+        if std::io::stdout().is_terminal() && !no_color && !dumb {
+            format!("\x1b[1m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let dim = |s: &str| {
+        if std::io::stdout().is_terminal() && !no_color && !dumb {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+
+    if !report.cache_present {
+        println!(
+            "No cached usage data yet (run `espial report` without --cached to scan local logs)."
+        );
+        return;
+    }
+
+    println!(
+        "{}",
+        bold(&format!(
+            "{}  {}  {}  {}  {}  {}  {}  {}",
+            pad_right(heading, kw),
+            pad_left("INPUT", 12),
+            pad_left("OUTPUT", 11),
+            pad_left("CACHE READ", 13),
+            pad_left("CACHE WRITE", 12),
+            pad_left("TOTAL", 13),
+            pad_left("CACHE HIT", 9),
+            pad_left("EST. API COST", 13),
+        ))
+    );
+    if report.rows.is_empty() {
+        println!(
+            "{}",
+            dim(&format!(
+                "No token usage recorded for {} to {}.",
+                report.since, report.until
+            ))
+        );
+    } else {
+        for r in &report.rows {
+            println!(
+                "{}  {}  {}  {}  {}  {}  {}  {}",
+                pad_right(&r.key, kw),
+                pad_left(&fmt_u64_commas(r.counts.input), 12),
+                pad_left(&fmt_u64_commas(r.counts.output), 11),
+                pad_left(&fmt_u64_commas(r.counts.cache_read), 13),
+                pad_left(&fmt_u64_commas(r.counts.cache_write), 12),
+                pad_left(&fmt_u64_commas(r.counts.total()), 13),
+                pad_left(&fmt_hit_cell(r.counts.cache_hit_ratio()), 9),
+                pad_left(&fmt_cost_cell(r.estimated_cost_usd), 13),
+            );
+        }
+        println!(
+            "{}",
+            bold(&format!(
+                "{}  {}  {}  {}  {}  {}  {}  {}",
+                pad_right("TOTAL", kw),
+                pad_left(&fmt_u64_commas(report.totals.counts.input), 12),
+                pad_left(&fmt_u64_commas(report.totals.counts.output), 11),
+                pad_left(&fmt_u64_commas(report.totals.counts.cache_read), 13),
+                pad_left(&fmt_u64_commas(report.totals.counts.cache_write), 12),
+                pad_left(&fmt_u64_commas(report.totals.counts.total()), 13),
+                pad_left(&fmt_hit_cell(report.totals.counts.cache_hit_ratio()), 9),
+                pad_left(&fmt_cost_cell(report.totals.estimated_cost_usd), 13),
+            ))
+        );
+    }
+    println!("\n{}", dim(pricing::COST_DISCLAIMER));
+    if report.totals.unpriced_tokens > 0 {
+        println!(
+            "{}",
+            dim(&format!(
+                "Note: {} tokens had no built-in list price (excluded from USD total; add overrides in ~/.config/espial/pricing.json).",
+                fmt_u64_commas(report.totals.unpriced_tokens)
+            ))
+        );
+    }
+}
+
+fn render_report_csv(report: &UsageReport) {
+    println!("key,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,requests,cache_hit_pct,estimated_cost_usd,unpriced_tokens,cost_basis");
+    let emit = |r: &usage::ReportRow| {
+        let hit = usage::round_pct_1(r.counts.cache_hit_ratio())
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_default();
+        let cost = r
+            .estimated_cost_usd
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_default();
+        println!(
+            "{},{},{},{},{},{},{},{hit},{cost},{},{}",
+            csv_escape(&r.key),
+            r.counts.input,
+            r.counts.output,
+            r.counts.cache_read,
+            r.counts.cache_write,
+            r.counts.total(),
+            r.counts.requests,
+            r.unpriced_tokens,
+            pricing::COST_BASIS
+        );
+    };
+    for r in &report.rows {
+        emit(r);
+    }
+    emit(&report.totals);
+}
+
+fn render_report_md(report: &UsageReport) {
+    let heading = match report.group_by {
+        GroupBy::Day => "Day",
+        GroupBy::Model => "Model",
+        GroupBy::Provider => "Provider",
+    };
+    println!("| {heading} | Input | Output | Cache Read | Cache Write | Total | Cache Hit | Est. API Cost |");
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for r in &report.rows {
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            r.key.replace('|', "\\|"),
+            fmt_u64_commas(r.counts.input),
+            fmt_u64_commas(r.counts.output),
+            fmt_u64_commas(r.counts.cache_read),
+            fmt_u64_commas(r.counts.cache_write),
+            fmt_u64_commas(r.counts.total()),
+            fmt_hit_cell(r.counts.cache_hit_ratio()),
+            fmt_cost_cell(r.estimated_cost_usd),
+        );
+    }
+    println!(
+        "| **Total** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |",
+        fmt_u64_commas(report.totals.counts.input),
+        fmt_u64_commas(report.totals.counts.output),
+        fmt_u64_commas(report.totals.counts.cache_read),
+        fmt_u64_commas(report.totals.counts.cache_write),
+        fmt_u64_commas(report.totals.counts.total()),
+        fmt_hit_cell(report.totals.counts.cache_hit_ratio()),
+        fmt_cost_cell(report.totals.estimated_cost_usd),
+    );
+    println!("\n*{}*", pricing::COST_DISCLAIMER);
+    if report.totals.unpriced_tokens > 0 {
+        println!(
+            "*Note: {} tokens had no built-in list price (excluded from USD total; add overrides in `~/.config/espial/pricing.json`).*",
+            fmt_u64_commas(report.totals.unpriced_tokens)
+        );
+    }
+}
+
+fn cmd_report(rest: &[String]) -> Result<(), String> {
+    let Some(a) = parse_subcommand(
+        rest,
+        &["--since", "--by", "--format", "--provider"],
+        &["--today", "--week", "--month", "--cached"],
+    )?
+    else {
+        return Ok(());
+    };
+    reject_extra_pos(&a)?;
+
+    let mut period_flags = 0usize;
+    let mut period = ReportPeriod::Week;
+    if a.has(&["--today"]) {
+        period_flags += 1;
+        period = ReportPeriod::Today;
+    }
+    if a.has(&["--week"]) {
+        period_flags += 1;
+        period = ReportPeriod::Week;
+    }
+    if a.has(&["--month"]) {
+        period_flags += 1;
+        period = ReportPeriod::Month;
+    }
+    if let Some(since_str) = a.value("--since") {
+        period_flags += 1;
+        let ts = util::parse_date_ymd(since_str)
+            .ok_or_else(|| format!("bad --since '{since_str}': expected YYYY-MM-DD"))?;
+        period = ReportPeriod::Since(ts);
+    }
+    if period_flags > 1 {
+        return Err("choose only one of --today, --week, --month, or --since".into());
+    }
+
+    let group_by = match a.value("--by") {
+        Some(v) => GroupBy::parse(v)
+            .ok_or_else(|| format!("bad --by '{v}': use day, model, or provider"))?,
+        None => GroupBy::Day,
+    };
+    let format = match a.value("--format") {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "table" => "table",
+            "json" => "json",
+            "csv" => "csv",
+            "md" | "markdown" => "md",
+            _ => return Err(format!("bad --format '{v}': use table, json, csv, or md")),
+        },
+        None => "table",
+    };
+    let provider_filter =
+        match a.value("--provider") {
+            Some(v) => Some(UsageProvider::parse(v).ok_or_else(|| {
+                format!("bad --provider '{v}': use claude, codex, or antigravity")
+            })?),
+            None => None,
+        };
+
+    let pricing = PricingTable::load_strict()?;
+    let now = util::now();
+    let cache = if a.has(&["--cached"]) {
+        usage::load_cache_readonly(&usage::cache_path())
+    } else {
+        Some(usage::refresh_default(now)?)
+    };
+    let report = usage::build_report(
+        cache.as_ref(),
+        &pricing,
+        period,
+        group_by,
+        provider_filter,
+        now,
+    );
+
+    match format {
+        "json" => {
+            let v = usage::report_to_json(&report, None, |s| s.to_string());
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+        "csv" => render_report_csv(&report),
+        "md" => render_report_md(&report),
+        _ => render_report_table(&report),
     }
     Ok(())
 }
