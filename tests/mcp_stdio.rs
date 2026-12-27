@@ -263,7 +263,7 @@ fn mcp_stdio_end_to_end_and_sanitization() {
     assert_eq!(responses.len(), 10);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 5);
     assert_eq!(
         responses[2]["result"]["structuredContent"]["accounts"]
             .as_array()
@@ -696,4 +696,126 @@ fn mcp_multi_provider_and_balance_parity() {
     assert!(!audit_text.contains("sk-or-v1-secretopenrouter123456"));
     assert!(!audit_text.contains("xai-secretxai987654"));
     assert!(!audit_text.contains("github_pat_secretpat123456789"));
+}
+
+#[test]
+fn mcp_get_usage_report_cache_only_and_bounds() {
+    let env = TempEnv::new("mcp-usage-report");
+    let bin = env!("CARGO_BIN_EXE_espial");
+    let cache_path = env.data_home.join("espial/usage-cache.json");
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let z = now.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let today = format!("{y:04}-{m:02}-{d:02}");
+
+    // Seed a local Claude log with secret prompt/folder name.
+    let proj = env.home.join(".claude/projects/secret-proj-name-77");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("s.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"assistant","cwd":"/home/alice/secret-proj-name-77","timestamp":"{d}T10:00:00Z","message":{{"id":"u1","model":"claude-sonnet-5-6","content":[{{"type":"text","text":"TOP_SECRET_PROMPT_88"}}],"usage":{{"input_tokens":2000,"output_tokens":500,"cache_read_input_tokens":8000,"cache_creation_input_tokens":0}}}}}}"#,
+                "\n",
+                r#"{{"type":"assistant","timestamp":"{d}T10:01:00Z","message":{{"id":"u2","model":"claude-haiku-5-5","usage":{{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}"#,
+                "\n"
+            ),
+            d = today
+        ),
+    )
+    .unwrap();
+
+    // 1. Before any scan, MCP must remain strictly cache-only (no cache file created).
+    let call_mcp = |msgs: &[Value]| -> (Vec<Value>, String) {
+        let mut child = Command::new(bin)
+            .arg("mcp")
+            .env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.config_home)
+            .env("XDG_DATA_HOME", &env.data_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            for m in msgs {
+                writeln!(stdin, "{m}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let res = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (res, stdout)
+    };
+
+    let (res0, raw0) = call_mcp(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today"}}}),
+    ]);
+    assert_eq!(
+        res0[1]["result"]["structuredContent"]["cache_present"],
+        false
+    );
+    assert_eq!(res0[1]["result"]["structuredContent"]["source"], "cache");
+    assert!(!cache_path.exists());
+    assert!(!raw0.contains("TOP_SECRET_PROMPT_88"));
+    assert!(!raw0.contains("secret-proj-name-77"));
+
+    // 2. Populate cache via `espial report`, then query via MCP with filters & limit.
+    let rep = Command::new(bin)
+        .args(["report", "--today", "--format", "json"])
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", &env.config_home)
+        .env("XDG_DATA_HOME", &env.data_home)
+        .output()
+        .unwrap();
+    assert!(rep.status.success());
+    assert!(cache_path.exists());
+
+    let (res1, raw1) = call_mcp(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today","group_by":"model","provider":"claude","limit":1}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":today,"group_by":"provider"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today","extra":true}}}),
+    ]);
+    assert!(!raw1.contains("TOP_SECRET_PROMPT_88"));
+    assert!(!raw1.contains("secret-proj-name-77"));
+    assert!(!raw1.contains("/home/alice"));
+
+    let by_model = &res1[1]["result"]["structuredContent"];
+    assert_eq!(by_model["cache_present"], true);
+    assert_eq!(by_model["truncated"], true);
+    assert_eq!(by_model["total_rows"], 2);
+    assert_eq!(by_model["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(by_model["rows"][0]["key"], "claude-sonnet-5-6");
+    assert_eq!(by_model["cost_basis"], "api_equivalent_estimate");
+
+    let by_prov = &res1[2]["result"]["structuredContent"];
+    assert_eq!(by_prov["rows"][0]["key"], "claude");
+    assert_eq!(by_prov["totals"]["total_tokens"], 10_650);
+
+    assert_eq!(res1[3]["error"]["code"], -32602);
+    let audit_path = env.data_home.join("espial/mcp-audit.jsonl");
+    assert_eq!(
+        fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

@@ -130,7 +130,6 @@ impl PricingTable {
         Self::load_from(&Self::path())
     }
 
-    #[allow(dead_code)]
     pub fn load_or_default() -> Self {
         Self::load_strict().unwrap_or_default()
     }

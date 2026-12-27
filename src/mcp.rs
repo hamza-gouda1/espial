@@ -5,8 +5,10 @@
 use crate::config::{Config, Provider};
 use crate::display::{self, AccountView};
 use crate::poll::{self, PollOptions};
+use crate::pricing::PricingTable;
 use crate::providers;
 use crate::state::{PerkKind, Snapshot, State};
+use crate::usage::{self, GroupBy, ReportPeriod, UsageProvider};
 use crate::util;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -399,6 +401,7 @@ impl Server {
             "recommend_account" => self.tool_recommend_account(&args, wall_now),
             "get_alerts" => self.tool_get_alerts(&args, wall_now),
             "get_quota_history" => self.tool_get_quota_history(&args, wall_now),
+            "get_usage_report" => self.tool_get_usage_report(&args, wall_now),
             _ => {
                 self.write_audit(wall_now, "tools/call", name, "unknown_tool");
                 return jsonrpc_error(
@@ -649,6 +652,89 @@ impl Server {
         )))
     }
 
+    fn tool_get_usage_report(
+        &self,
+        args: &Map<String, Value>,
+        now: i64,
+    ) -> Result<Outcome, InvalidParam> {
+        reject_unknown_keys(args, &["period", "since", "group_by", "provider", "limit"])?;
+
+        let period_opt = match args.get("period") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match s.as_str() {
+                "today" => Some(ReportPeriod::Today),
+                "week" => Some(ReportPeriod::Week),
+                "month" => Some(ReportPeriod::Month),
+                _ => {
+                    return Err(InvalidParam(
+                        "invalid period: expected today, week, or month".into(),
+                    ))
+                }
+            },
+            _ => return Err(InvalidParam("period must be a string".into())),
+        };
+        let since_opt = match args.get("since") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(
+                util::parse_date_ymd(s)
+                    .ok_or_else(|| InvalidParam("invalid since: expected YYYY-MM-DD".into()))?,
+            ),
+            _ => return Err(InvalidParam("since must be a string".into())),
+        };
+        if period_opt.is_some() && since_opt.is_some() {
+            return Err(InvalidParam(
+                "specify either period or since, not both".into(),
+            ));
+        }
+        let period = since_opt
+            .map(ReportPeriod::Since)
+            .or(period_opt)
+            .unwrap_or(ReportPeriod::Week);
+
+        let group_by = match args.get("group_by") {
+            None | Some(Value::Null) => GroupBy::Day,
+            Some(Value::String(s)) => match s.as_str() {
+                "day" => GroupBy::Day,
+                "model" => GroupBy::Model,
+                "provider" => GroupBy::Provider,
+                _ => {
+                    return Err(InvalidParam(
+                        "invalid group_by: expected day, model, or provider".into(),
+                    ))
+                }
+            },
+            _ => return Err(InvalidParam("group_by must be a string".into())),
+        };
+
+        let provider = match args.get("provider") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match s.as_str() {
+                "claude" => Some(UsageProvider::Claude),
+                "codex" => Some(UsageProvider::Codex),
+                "antigravity" => Some(UsageProvider::Antigravity),
+                _ => {
+                    return Err(InvalidParam(
+                        "invalid provider: expected claude, codex, or antigravity".into(),
+                    ))
+                }
+            },
+            _ => return Err(InvalidParam("provider must be a string".into())),
+        };
+
+        let limit = opt_i64_range(args, "limit", 1, 100)?.unwrap_or(50) as usize;
+        let cache = usage::load_cache_readonly(&usage::cache_path());
+        let pricing = PricingTable::load_or_default();
+        Ok(Outcome::Ok(build_usage_report_payload(
+            cache.as_ref(),
+            &pricing,
+            period,
+            group_by,
+            provider,
+            limit,
+            now,
+        )))
+    }
+
     fn write_audit(&self, ts: i64, method: &str, target: &str, outcome: &str) {
         if !self.opts.audit_log {
             return;
@@ -858,6 +944,43 @@ fn tool_definitions(allow_live: bool) -> Value {
                         "minimum": 1,
                         "maximum": 200,
                         "description": "Maximum number of recent events to return (default 50, max 200)"
+                    }
+                }
+            },
+            "annotations": ro
+        },
+        {
+            "name": "get_usage_report",
+            "description": "Read cached local token usage totals and API-equivalent cost estimates (never scans session logs, never billed cost).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "period": {
+                        "type": "string",
+                        "enum": ["today", "week", "month"],
+                        "description": "Preset UTC date window (default week; mutually exclusive with since)"
+                    },
+                    "since": {
+                        "type": "string",
+                        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                        "description": "Start UTC date YYYY-MM-DD (mutually exclusive with period)"
+                    },
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["day", "model", "provider"],
+                        "description": "Aggregation grouping (default day)"
+                    },
+                    "provider": {
+                        "type": "string",
+                        "enum": ["claude", "codex", "antigravity"],
+                        "description": "Filter by local log provider"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of rows to return (default 50, max 100)"
                     }
                 }
             },
@@ -1258,6 +1381,35 @@ fn read_bounded_history_lines(path: &Path, max_bytes: u64) -> (Vec<String>, bool
         let _ = lines.next();
     }
     (lines.map(ToString::to_string).collect(), truncated)
+}
+
+fn sanitize_usage_key(s: &str) -> String {
+    sanitize_text(s, 80)
+}
+
+fn build_usage_report_payload(
+    cache: Option<&usage::UsageCache>,
+    pricing: &PricingTable,
+    period: ReportPeriod,
+    group_by: GroupBy,
+    provider: Option<UsageProvider>,
+    limit: usize,
+    now: i64,
+) -> Value {
+    let report = usage::build_report(cache, pricing, period, group_by, provider, now);
+    let mut payload = usage::report_to_json(&report, Some(limit), sanitize_usage_key);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("source".into(), json!("cache"));
+        if !report.cache_present {
+            obj.insert(
+                "note".into(),
+                json!(
+                    "usage cache not populated yet; run `espial report` or start `espial.service`"
+                ),
+            );
+        }
+    }
+    payload
 }
 
 fn build_history_payload(
@@ -1946,7 +2098,7 @@ mod tests {
             )
             .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
         for t in list {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
@@ -2363,5 +2515,102 @@ mod tests {
         assert!(clean.contains("[redacted-email]"));
         assert!(clean.contains("[redacted]"));
         assert!(clean.contains("~/.codex/auth.json"));
+    }
+
+    #[test]
+    fn get_usage_report_validation_truncation_and_redaction() {
+        let mut srv = Server::new(Options {
+            audit_log: false,
+            ..Default::default()
+        });
+        srv.handle_raw_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            1_700_000_000,
+            10,
+        );
+
+        let bad_cases = [
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"extra":1}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today","since":"2026-12-01"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":"2026-02-30"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":"../etc"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"provider":"openai"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"group_by":"project"}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"limit":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"limit":101}}}"#,
+        ];
+        for raw in bad_cases {
+            let r = srv.handle_raw_line(raw, 1_700_000_000, 10).unwrap();
+            assert_eq!(r["error"]["code"], ERR_INVALID_PARAMS, "case: {raw}");
+        }
+
+        // Defense-in-depth redaction + limit truncation on crafted cache data.
+        let now = util::parse_iso8601("2026-12-27T12:00:00Z").unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "1:2".to_string(),
+            usage::CachedFile {
+                dev: 1,
+                ino: 2,
+                provider: UsageProvider::Claude,
+                offset: 100,
+                size: 100,
+                mtime_secs: now,
+                buckets: vec![
+                    usage::DailyModelBucket {
+                        date: "2026-12-27".into(),
+                        model: "\x1b[31mBearer sk-secret123456 alice@example.com /home/bob/proj"
+                            .into(),
+                        counts: usage::TokenCounts {
+                            input: 1000,
+                            output: 500,
+                            cache_read: 0,
+                            cache_write: 0,
+                            requests: 1,
+                        },
+                    },
+                    usage::DailyModelBucket {
+                        date: "2026-12-27".into(),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: usage::TokenCounts {
+                            input: 100,
+                            output: 50,
+                            cache_read: 200,
+                            cache_write: 0,
+                            requests: 1,
+                        },
+                    },
+                ],
+                claude_dedup: None,
+                codex_state: None,
+            },
+        );
+        let cache = usage::UsageCache {
+            schema_version: usage::CACHE_SCHEMA_VERSION,
+            updated_at: now,
+            files,
+            stats: usage::CacheStats::default(),
+        };
+        let pricing = PricingTable::default();
+        let payload = build_usage_report_payload(
+            Some(&cache),
+            &pricing,
+            ReportPeriod::Today,
+            GroupBy::Model,
+            None,
+            1,
+            now,
+        );
+        assert_eq!(payload["source"], "cache");
+        assert_eq!(payload["truncated"], true);
+        assert_eq!(payload["total_rows"], 2);
+        assert_eq!(payload["rows"].as_array().unwrap().len(), 1);
+        let s = payload.to_string();
+        assert!(!s.contains('\x1b'));
+        assert!(!s.contains("sk-secret123456"));
+        assert!(!s.contains("alice@example.com"));
+        assert!(!s.contains("/home/bob"));
+        assert!(s.contains("[redacted]"));
+        assert!(s.contains("[redacted-email]"));
     }
 }
