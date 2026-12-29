@@ -82,6 +82,118 @@ export function fmtDur(secs) {
 
 export const fmtAgo = secs => (secs < 60 ? 'just now' : `${fmtDur(secs)} ago`);
 
+/** Tight relative age for pill badges: "just now", "12m ago", "3h ago", "4d ago". */
+export function fmtAgoCompact(secs) {
+    if (typeof secs !== 'number' || !Number.isFinite(secs) || secs < 60)
+        return 'just now';
+    if (secs < 3600)
+        return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86_400)
+        return `${Math.floor(secs / 3600)}h ago`;
+    return `${Math.floor(secs / 86_400)}d ago`;
+}
+
+/** Explain why an offline/remembered account shows cached or estimated-refilled quota. */
+export function offlineEstimateInfo(acc, now, serviceTitle = 'App') {
+    if (!acc?.offline)
+        return null;
+    const wins = (acc.windows ?? []).filter(isMain);
+    const pool = wins.length ? wins : (acc.windows ?? []);
+    const refilledWindows = pool.filter(w =>
+        typeof w.detail === 'string' && w.detail.toLowerCase().includes('refilled')
+    );
+    const allRefilled = hasHeadroom(acc) && acc.headroom >= 99.5 && refilledWindows.length > 0;
+    const partialRefilled = !allRefilled && refilledWindows.length > 0;
+    const ageSecs = (typeof acc.updated_at === 'number' && Number.isFinite(acc.updated_at))
+        ? Math.max(0, now - acc.updated_at)
+        : null;
+    const badge = ageSecs !== null ? `Cached ${fmtAgoCompact(ageSecs)}` : 'Cached';
+    const refilledNames = [...new Set(refilledWindows.map(w => w.name))].join('/');
+    let switchSummary;
+    if (allRefilled)
+        switchSummary = 'est. refilled';
+    else if (partialRefilled)
+        switchSummary = `${refilledNames} est. refilled`;
+    else
+        switchSummary = ageSecs !== null ? `cached ${fmtAgoCompact(ageSecs)}` : 'cached';
+
+    let drawerExplanation;
+    if (ageSecs === null) {
+        drawerExplanation = `Not seen yet. Switch to this account in ${serviceTitle} once to populate quota.`;
+    } else if (String(acc.offline).toLowerCase().includes('closed')) {
+        drawerExplanation = `${serviceTitle} app is closed — estimated from last check ${fmtAgo(ageSecs)} + reset timers.`;
+    } else {
+        drawerExplanation = `Not open in ${serviceTitle} — estimated from last check ${fmtAgo(ageSecs)} + reset timers.`;
+    }
+
+    return {
+        ageSecs,
+        allRefilled,
+        partialRefilled,
+        refilledWindows: refilledWindows.map(w => w.name),
+        badge,
+        switchSummary,
+        drawerExplanation,
+    };
+}
+
+/** Return the most urgent depleting or empty main window for a live account. */
+export function activeUrgency(acc, now) {
+    if (!acc || acc.offline || acc.error)
+        return null;
+    const candidates = (acc.windows ?? []).filter(isMain);
+    let best = null;
+    for (const w of candidates) {
+        const st = forecastStatus(w, now);
+        if (st.kind !== 'empty' && st.kind !== 'depleting')
+            continue;
+        const entry = {
+            kind: st.kind,
+            windowName: w.name === '5h' ? '5-hour' : 'Weekly',
+            shortWindow: w.name === '5h' ? '5h' : 'week',
+            emptyAt: st.kind === 'depleting' ? st.emptyAt : null,
+            resetsAt: w.resets_at ?? null,
+            secsUntilEmpty: st.kind === 'depleting' ? st.emptyAt - now : 0,
+            secsUntilReset: w.resets_at ? w.resets_at - now : null,
+        };
+        if (!best) {
+            best = entry;
+        } else if (entry.kind === 'empty' && best.kind !== 'empty') {
+            best = entry;
+        } else if (entry.kind === 'depleting' && best.kind === 'depleting' && entry.emptyAt < best.emptyAt) {
+            best = entry;
+        }
+    }
+    return best;
+}
+
+/** Structured switch recommendations for multi-account services. */
+export function switchRecommendations(accounts, services, now) {
+    const out = [];
+    for (const s of services) {
+        const seen = accounts.filter(a => a.provider === s.id && hasQuota(a) && hasHeadroom(a));
+        if (seen.length < 2)
+            continue;
+        const best = [...seen].sort((a, b) => b.headroom - a.headroom)[0];
+        const current = seen.find(a => a.in_app);
+        if (!current || best === current || best.headroom < 15)
+            continue;
+        const urgency = activeUrgency(current, now);
+        const clearlyRoomier = best.headroom >= current.headroom + 10;
+        const urgentBetter = Boolean(urgency) && best.headroom > current.headroom;
+        if (clearlyRoomier || urgentBetter) {
+            out.push({
+                service: s,
+                best,
+                current,
+                offlineInfo: offlineEstimateInfo(best, now, s.title),
+                urgency,
+            });
+        }
+    }
+    return out;
+}
+
 /** 40%+ ok, 15-39% warn, under 15% low. */
 export const level = left => (left >= 40 ? 'ok' : left >= 15 ? 'warn' : 'low');
 export const pct = v => `${Math.round(v)}%`;

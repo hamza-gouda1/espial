@@ -706,6 +706,7 @@ fn cmd_recommend(rest: &[String]) -> Result<(), String> {
 
     if a.has(&["--json"]) {
         let to_json = |r: &Rec<'_>| {
+            let checked_at = r.view.st.and_then(|s| s.last_ok_at);
             json!({
                 "id": r.view.acc.id,
                 "provider": r.view.acc.provider.name(),
@@ -714,6 +715,8 @@ fn cmd_recommend(rest: &[String]) -> Result<(), String> {
                 "balance": r.balance,
                 "in_app": r.view.in_app,
                 "offline": r.view.offline,
+                "estimated_refilled": display::is_estimated_refilled(r.view.offline, r.view.snap.as_ref()),
+                "checked_at": checked_at,
                 "plan": r.view.snap.as_ref().and_then(Snapshot::plan_ref),
             })
         };
@@ -738,7 +741,12 @@ fn cmd_recommend(rest: &[String]) -> Result<(), String> {
             (None, Some(b)) => b.formatted(),
             (None, None) => "—".into(),
         };
-        let note = if r.view.offline { " (last seen)" } else { "" };
+        let note = display::offline_suffix(
+            r.view.offline,
+            r.view.snap.as_ref(),
+            r.view.st.and_then(|s| s.last_ok_at),
+            now,
+        );
         println!(
             "{mark} {:<24} {:<11} {amount}{note}",
             r.view.acc.label,

@@ -5,10 +5,12 @@ import assert from 'node:assert/strict';
 import {
     SERVICES,
     accountSourceLabel,
+    activeUrgency,
     balanceLevel,
     bestPool,
     evenPace,
     fmtAgo,
+    fmtAgoCompact,
     fmtBalance,
     fmtDur,
     fmtTokens,
@@ -20,6 +22,7 @@ import {
     isMain,
     level,
     needsSignIn,
+    offlineEstimateInfo,
     panelNumbers,
     pct,
     plainError,
@@ -27,6 +30,7 @@ import {
     resets,
     resolveServices,
     selectBestAccount,
+    switchRecommendations,
     usableResets,
     usageTodaySummary,
     windowOf,
@@ -297,5 +301,117 @@ assert.deepEqual(
     }),
     {label: 'Today: 900 tok', detail: '<$0.01 API est.'}
 );
+
+// Offline estimates, compact ages, urgency, and switch recommendations
+assert.equal(fmtAgoCompact(10), 'just now');
+assert.equal(fmtAgoCompact(12 * 60 + 5), '12m ago');
+assert.equal(fmtAgoCompact(3 * 3600 + 20), '3h ago');
+assert.equal(fmtAgoCompact(4 * 86_400 + 15 * 3600), '4d ago');
+
+assert.equal(offlineEstimateInfo({offline: null}, now, 'Antigravity'), null);
+const agRefilled = {
+    id: 'ag-2',
+    provider: 'antigravity',
+    label: 'AG Personal',
+    offline: 'not the account open in Antigravity',
+    updated_at: now - (4 * 86_400 + 15 * 3600),
+    headroom: 100,
+    error: null,
+    windows: [
+        {name: '5h', left_pct: 100, detail: 'estimated refilled since last check'},
+        {name: 'week', left_pct: 100, detail: 'estimated refilled since last check'},
+    ],
+};
+const infoRefilled = offlineEstimateInfo(agRefilled, now, 'Antigravity');
+assert.equal(infoRefilled.allRefilled, true);
+assert.equal(infoRefilled.partialRefilled, false);
+assert.equal(infoRefilled.badge, 'Cached 4d ago');
+assert.equal(infoRefilled.switchSummary, 'est. refilled');
+assert.equal(
+    infoRefilled.drawerExplanation,
+    'Not open in Antigravity — estimated from last check 4d 15h ago + reset timers.'
+);
+
+const agPartial = {
+    id: 'ag-3',
+    provider: 'antigravity',
+    label: 'AG Side',
+    offline: 'not the account open in Antigravity',
+    updated_at: now - 3 * 3600,
+    headroom: 72,
+    error: null,
+    windows: [
+        {name: '5h', left_pct: 100, detail: 'estimated refilled since last check'},
+        {name: 'week', left_pct: 72},
+    ],
+};
+const infoPartial = offlineEstimateInfo(agPartial, now, 'Antigravity');
+assert.equal(infoPartial.allRefilled, false);
+assert.equal(infoPartial.partialRefilled, true);
+assert.equal(infoPartial.switchSummary, '5h est. refilled');
+assert.equal(infoPartial.badge, 'Cached 3h ago');
+
+const agClosed = {
+    offline: 'Antigravity app is closed',
+    updated_at: now - 1800,
+    headroom: 60,
+    windows: [{name: '5h', left_pct: 60}],
+};
+assert.equal(
+    offlineEstimateInfo(agClosed, now, 'Antigravity').drawerExplanation,
+    'Antigravity app is closed — estimated from last check 30m ago + reset timers.'
+);
+
+const agActiveDepleting = {
+    id: 'ag-1',
+    provider: 'antigravity',
+    label: 'AG Work',
+    in_app: true,
+    offline: null,
+    error: null,
+    headroom: 28,
+    windows: [
+        {name: '5h', left_pct: 28, resets_at: now + 9000, window_mins: 300},
+        {name: 'week', left_pct: 80, resets_at: now + 300000, window_mins: 10080},
+    ],
+};
+const urg = activeUrgency(agActiveDepleting, now);
+assert.equal(urg.kind, 'depleting');
+assert.equal(urg.shortWindow, '5h');
+assert.equal(activeUrgency({...agActiveDepleting, offline: 'closed'}, now), null);
+
+const recs = switchRecommendations(
+    [agActiveDepleting, agRefilled],
+    [{id: 'antigravity', title: 'Antigravity', tag: 'AG', auth: 'app'}],
+    now
+);
+assert.equal(recs.length, 1);
+assert.equal(recs[0].best.id, 'ag-2');
+assert.equal(recs[0].offlineInfo.allRefilled, true);
+assert.equal(recs[0].urgency.kind, 'depleting');
+
+// Urgency triggers recommendation even when delta < 10%
+const recsUrgentSmall = switchRecommendations(
+    [
+        {
+            id: 'ag-cur',
+            provider: 'antigravity',
+            label: 'AG Cur',
+            in_app: true,
+            headroom: 20,
+            windows: [{name: '5h', left_pct: 20, resets_at: now + 9000, window_mins: 300}],
+        },
+        {
+            id: 'ag-alt',
+            provider: 'antigravity',
+            label: 'AG Alt',
+            headroom: 26,
+            windows: [{name: '5h', left_pct: 26, resets_at: now + 9000, window_mins: 300}],
+        },
+    ],
+    [{id: 'antigravity', title: 'Antigravity', tag: 'AG', auth: 'app'}],
+    now
+);
+assert.equal(recsUrgentSmall.length, 1);
 
 console.log('All Espial extension logic tests passed.');

@@ -699,3 +699,148 @@ fn report_cli_formats_periods_pricing_overrides_and_privacy() {
     assert_eq!(cv_off["daily_token_budget"], Value::Null);
     assert_eq!(cv_off["daily_cost_budget_usd"], Value::Null);
 }
+
+#[test]
+fn recommend_and_table_clarify_offline_refilled_vs_partial_cached() {
+    let env = TempEnv::new("offline-wording");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let four_days_ago = now - (4 * 86_400 + 15 * 3600);
+    let three_hours_ago = now - (3 * 3600 + 10 * 60);
+
+    let cfg = json!({
+        "interval_secs": 300,
+        "codex_app_offered": true,
+        "antigravity_app_offered": true,
+        "accounts": [
+            {
+                "id": "antigravity-app",
+                "provider": "antigravity",
+                "label": "Antigravity (app login)",
+                "shared": true
+            },
+            {
+                "id": "antigravity-1",
+                "provider": "antigravity",
+                "label": "AG Work",
+                "shared": true,
+                "email": "work@example.com"
+            },
+            {
+                "id": "antigravity-2",
+                "provider": "antigravity",
+                "label": "AG Personal",
+                "shared": true,
+                "email": "personal@example.com"
+            },
+            {
+                "id": "antigravity-3",
+                "provider": "antigravity",
+                "label": "AG Archive",
+                "shared": true,
+                "email": "archive@example.com"
+            }
+        ]
+    });
+    fs::write(
+        env.config_home.join("espial/config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let state = json!({
+        "accounts": {
+            "antigravity-app": {
+                "last_ok_at": now - 60,
+                "last_attempt_at": now - 60,
+                "last_ok": {
+                    "plan": "pro",
+                    "account_key": "work@example.com",
+                    "windows": [
+                        { "name": "5h", "used_pct": 70.0, "resets_at": now + 10000 },
+                        { "name": "week", "used_pct": 50.0, "resets_at": now + 300000 }
+                    ]
+                }
+            },
+            "antigravity-1": {
+                "last_ok_at": now - 60,
+                "last_attempt_at": now - 60,
+                "last_ok": {
+                    "plan": "pro",
+                    "account_key": "work@example.com",
+                    "windows": [
+                        { "name": "5h", "used_pct": 70.0, "resets_at": now + 10000 },
+                        { "name": "week", "used_pct": 50.0, "resets_at": now + 300000 }
+                    ]
+                }
+            },
+            "antigravity-2": {
+                "last_ok_at": four_days_ago,
+                "last_attempt_at": now - 60,
+                "offline": "not the account open in Antigravity",
+                "last_ok": {
+                    "plan": "pro",
+                    "account_key": "personal@example.com",
+                    "windows": [
+                        { "name": "5h", "used_pct": 80.0, "resets_at": now - 3600 },
+                        { "name": "week", "used_pct": 90.0, "resets_at": now - 1800 }
+                    ]
+                }
+            },
+            "antigravity-3": {
+                "last_ok_at": three_hours_ago,
+                "last_attempt_at": now - 60,
+                "offline": "not the account open in Antigravity",
+                "last_ok": {
+                    "plan": "pro",
+                    "account_key": "archive@example.com",
+                    "windows": [
+                        { "name": "5h", "used_pct": 20.0, "resets_at": now + 12000 },
+                        { "name": "week", "used_pct": 28.0, "resets_at": now + 300000 }
+                    ]
+                }
+            }
+        }
+    });
+    fs::write(
+        env.data_home.join("espial/state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    let rec_txt =
+        String::from_utf8(run_espial(&env, &["recommend", "--provider", "antigravity"]).stdout)
+            .unwrap();
+    assert!(!rec_txt.contains("(last seen)"), "text was: {rec_txt}");
+    assert!(
+        rec_txt.contains("AG Personal") && rec_txt.contains("est. refilled (checked 4d 15h ago)"),
+        "text was: {rec_txt}"
+    );
+    assert!(
+        rec_txt.contains("AG Archive") && rec_txt.contains("cached 3h 10m ago"),
+        "text was: {rec_txt}"
+    );
+
+    let rec_json: Value = serde_json::from_slice(
+        &run_espial(&env, &["recommend", "--provider", "antigravity", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(rec_json["recommended"]["id"], "antigravity-2");
+    assert_eq!(rec_json["recommended"]["estimated_refilled"], true);
+    assert_eq!(rec_json["recommended"]["checked_at"], four_days_ago);
+    let archive = rec_json["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "antigravity-3")
+        .unwrap();
+    assert_eq!(archive["estimated_refilled"], false);
+    assert_eq!(archive["checked_at"], three_hours_ago);
+
+    let tbl = String::from_utf8(run_espial(&env, &["--cached"]).stdout).unwrap();
+    assert!(!tbl.contains("last seen)"), "table was: {tbl}");
+    assert!(tbl.contains("est. refilled"), "table was: {tbl}");
+    assert!(tbl.contains("checked 4d 15h ago"), "table was: {tbl}");
+}

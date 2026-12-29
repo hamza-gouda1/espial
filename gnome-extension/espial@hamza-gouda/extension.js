@@ -21,10 +21,12 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {
     accountSourceLabel,
+    activeUrgency,
     balanceLevel,
     bestPool,
     evenPace,
     fmtAgo,
+    fmtAgoCompact,
     fmtBalance,
     fmtDur,
     forecastStatus,
@@ -35,6 +37,7 @@ import {
     isMain,
     level,
     needsSignIn,
+    offlineEstimateInfo,
     panelNumbers,
     pct,
     plainError,
@@ -42,6 +45,7 @@ import {
     resets,
     resolveServices,
     selectBestAccount,
+    switchRecommendations,
     usableResets,
     usageTodaySummary,
     windowOf,
@@ -980,7 +984,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
         const services = resolveServices(this._data);
         this._addUsageTodayStrip(body);
-        this._addAdviceBanner(body, visible, services);
+        this._addAdviceBanner(body, visible, services, now);
         this._addResetsBanner(body, visible, now);
 
         for (const s of services) {
@@ -1009,30 +1013,55 @@ class QuotaIndicator extends PanelMenu.Button {
         body.add_child(strip);
     }
 
-    /** Switch suggestion banner: only when a multi-account service has a clearly roomier option. */
-    _addAdviceBanner(body, accounts, services) {
-        const lines = [];
-        for (const s of services) {
-            const seen = accounts.filter(a => a.provider === s.id && hasQuota(a) && hasHeadroom(a));
-            if (seen.length < 2)
-                continue;
-            const best = [...seen].sort((a, b) => b.headroom - a.headroom)[0];
-            const current = seen.find(a => a.in_app);
-            if (current && best !== current && best.headroom >= 15 && best.headroom >= current.headroom + 10) {
-                const note = best.offline ? ' (last seen)' : '';
-                lines.push({title: s.title, text: `Switch to ${best.label} · ${panelNumbers(best)} left${note}`});
-            }
-        }
-        if (!lines.length)
+    /** Switch suggestion banner: only when a multi-account service has a clearly roomier or more urgent option. */
+    _addAdviceBanner(body, accounts, services, now) {
+        const recs = switchRecommendations(accounts, services, now);
+        if (!recs.length)
             return;
         const card = vbox({style_class: 'esp-banner esp-banner-advice'});
         card.add_child(label('RECOMMENDED SWITCH', 'esp-caption esp-warn-text'));
-        for (const l of lines) {
-            const row = new St.BoxLayout({style_class: 'esp-banner-row'});
-            row.add_child(label(l.title, 'esp-small esp-semi', {style: 'width: 82px;'}));
-            row.add_child(wrap(l.text, 'esp-small', TEXT_W - 116));
-            card.add_child(row);
-        }
+        recs.forEach((rec, idx) => {
+            if (idx > 0)
+                card.add_child(new St.Widget({style_class: 'esp-divider'}));
+            const block = vbox({style: 'spacing: 3px;'});
+            const topRow = new St.BoxLayout({style_class: 'esp-banner-row', y_align: CENTER});
+            const titleLbl = label(`Switch to ${rec.best.label}`, 'esp-small esp-semi', {x_expand: true});
+            titleLbl.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            topRow.add_child(titleLbl);
+            topRow.add_child(label(panelNumbers(rec.best), 'esp-num esp-ok-text'));
+            if (rec.offlineInfo)
+                topRow.add_child(label(rec.offlineInfo.badge, 'esp-badge esp-badge-muted'));
+            block.add_child(topRow);
+
+            if (rec.offlineInfo) {
+                const ageText = rec.offlineInfo.ageSecs !== null ? fmtAgo(rec.offlineInfo.ageSecs) : null;
+                let sub;
+                if (rec.offlineInfo.allRefilled)
+                    sub = ageText ? `Est. refilled since last check ${ageText}` : 'Est. refilled (cached snapshot)';
+                else if (rec.offlineInfo.partialRefilled)
+                    sub = `${rec.offlineInfo.switchSummary} · other limits cached ${ageText ?? ''}`.trim();
+                else
+                    sub = ageText ? `Estimated from last check ${ageText}` : 'Estimated from cached snapshot';
+                block.add_child(wrap(sub, 'esp-tiny esp-muted', TEXT_W - 24));
+            }
+
+            if (rec.urgency?.kind === 'depleting') {
+                const resetPart = rec.urgency.secsUntilReset ? ` (resets in ${fmtDur(rec.urgency.secsUntilReset)})` : '';
+                block.add_child(wrap(
+                    `${rec.current.label}: ${rec.urgency.shortWindow} hits 0% ${fmtWhen(rec.urgency.emptyAt, now)}${resetPart}`,
+                    'esp-tiny esp-warn-text',
+                    TEXT_W - 24
+                ));
+            } else if (rec.urgency?.kind === 'empty') {
+                const untilPart = rec.urgency.resetsAt ? ` until ${fmtClock(rec.urgency.resetsAt)}` : '';
+                block.add_child(wrap(
+                    `${rec.current.label}: ${rec.urgency.shortWindow} empty${untilPart}`,
+                    'esp-tiny esp-low-text',
+                    TEXT_W - 24
+                ));
+            }
+            card.add_child(block);
+        });
         body.add_child(card);
     }
 
@@ -1125,9 +1154,9 @@ class QuotaIndicator extends PanelMenu.Button {
         if (acc.in_app)
             chips.add_child(label('Active', 'esp-badge esp-badge-accent'));
         else if (acc.offline && acc.updated_at)
-            chips.add_child(label(`Seen ${fmtAgo(now - acc.updated_at)}`, 'esp-badge'));
+            chips.add_child(label(`Cached ${fmtAgoCompact(now - acc.updated_at)}`, 'esp-badge esp-badge-muted'));
         else if (acc.offline)
-            chips.add_child(label('Offline', 'esp-badge'));
+            chips.add_child(label('Cached', 'esp-badge esp-badge-muted'));
         if (acc.plan)
             chips.add_child(label(acc.plan, 'esp-badge'));
         const resetCount = usableResets(acc).reduce((m, r) => m + (r.count ?? 1), 0);
@@ -1175,6 +1204,19 @@ class QuotaIndicator extends PanelMenu.Button {
             balRow.add_child(label('BALANCE', 'esp-tiny esp-muted'));
             balRow.add_child(label(fmtBalance(acc.balance), `esp-num esp-${balanceLevel(acc)}-text`));
             col.add_child(balRow);
+        }
+
+        if (acc.in_app && !acc.offline && !acc.error) {
+            const urgency = activeUrgency(acc, now);
+            if (urgency?.kind === 'depleting') {
+                const resetPart = urgency.secsUntilReset ? ` · resets in ${fmtDur(urgency.secsUntilReset)}` : '';
+                col.add_child(wrap(
+                    `${urgency.windowName} pace: hits 0% ${fmtWhen(urgency.emptyAt, now)}${resetPart}`,
+                    'esp-tiny esp-warn-text',
+                    TEXT_W - 52,
+                    {style: 'padding-left: 22px;'}
+                ));
+            }
         }
 
         btn.set_child(col);
@@ -1263,9 +1305,17 @@ class QuotaIndicator extends PanelMenu.Button {
     _buildDetails(acc, now, services) {
         const box = vbox({style_class: 'esp-details'});
         const hasErr = Boolean(acc.error);
+        const svcTitle = services.find(s => s.id === acc.provider)?.title ?? 'App';
+        const offlineInfo = offlineEstimateInfo(acc, now, svcTitle);
+
+        if (offlineInfo) {
+            const note = new St.Bin({style_class: 'esp-offline-note', x_expand: true});
+            note.set_child(wrap(offlineInfo.drawerExplanation, 'esp-tiny esp-muted', TEXT_W - 84));
+            box.add_child(note);
+        }
 
         if (acc.offline && !acc.updated_at) {
-            box.add_child(wrap('Not seen yet. Switch to this account in Antigravity once to populate quota.', 'esp-small esp-muted', TEXT_W - 64));
+            // Explanation already shown above.
         } else {
             const mainWindows = (acc.windows ?? []).filter(isMain);
             let lastGroup = Symbol('init');
@@ -1341,7 +1391,7 @@ class QuotaIndicator extends PanelMenu.Button {
         const foot = new St.BoxLayout({style_class: 'esp-details-footer', y_align: CENTER});
         const source = accountSourceLabel(acc, services);
         const fresh = acc.updated_at
-            ? (acc.offline ? `last seen ${fmtAgo(now - acc.updated_at)}` : `updated ${fmtAgo(now - acc.updated_at)}`)
+            ? (acc.offline ? `checked ${fmtAgo(now - acc.updated_at)}` : `updated ${fmtAgo(now - acc.updated_at)}`)
             : null;
         const meta = [acc.plan, source, fresh].filter(Boolean).join(' · ');
         foot.add_child(label(meta, 'esp-tiny esp-subtle', {x_expand: true}));

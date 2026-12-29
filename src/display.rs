@@ -58,7 +58,7 @@ fn projected(s: &Snapshot, stale: bool, now: i64) -> Snapshot {
                 }
                 w.used_pct = 0.0;
                 w.resets_at = None;
-                w.detail = Some("refilled since it was last seen".into());
+                w.detail = Some("estimated refilled since last check".into());
             }
         }
         for w in &mut s.windows {
@@ -67,7 +67,7 @@ fn projected(s: &Snapshot, stale: bool, now: i64) -> Snapshot {
                 && w.detail.as_deref().is_some_and(|d| d.contains("paused"))
             {
                 w.used_pct = 0.0;
-                w.detail = Some("refilled since it was last seen".into());
+                w.detail = Some("estimated refilled since last check".into());
             }
         }
         if s.windows.iter().all(|w| w.used_pct < 100.0) {
@@ -247,21 +247,57 @@ fn cell(w: Option<&Window>, p: &Paint) -> String {
     }
 }
 
-fn status(r: &Row, p: &Paint) -> String {
+pub fn is_estimated_refilled(offline: bool, snap: Option<&Snapshot>) -> bool {
+    let Some(s) = snap else {
+        return false;
+    };
+    offline
+        && s.headroom().is_some_and(|h| h >= 99.5)
+        && s.windows.iter().any(|w| {
+            w.detail
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("refilled"))
+        })
+}
+
+pub fn offline_suffix(
+    offline: bool,
+    snap: Option<&Snapshot>,
+    last_ok_at: Option<i64>,
+    now: i64,
+) -> String {
+    if !offline {
+        return String::new();
+    }
+    let age = last_ok_at.map(|t| util::fmt_ago_at(t, now));
+    if is_estimated_refilled(offline, snap) {
+        match age {
+            Some(a) => format!(" · est. refilled (checked {a})"),
+            None => " · est. refilled (cached)".into(),
+        }
+    } else {
+        match age {
+            Some(a) => format!(" · cached {a}"),
+            None => " · cached".into(),
+        }
+    }
+}
+
+fn status(r: &Row, p: &Paint, now: i64) -> String {
     let Some(s) = r.st else {
         return p.c("2", "not checked yet");
     };
     if let Some(e) = &s.error {
         let age = s
             .last_ok_at
-            .map(|t| format!(" (numbers from {})", util::fmt_ago(t)))
+            .map(|t| format!(" (numbers from {})", util::fmt_ago_at(t, now)))
             .unwrap_or_default();
         return p.c("31", &format!("⚠ {e}{age}"));
     }
     if let Some(o) = &s.offline {
         let age = s
             .last_ok_at
-            .map(|t| format!(", last seen {}", util::fmt_ago(t)))
+            .map(|t| format!(" (checked {})", util::fmt_ago_at(t, now)))
             .unwrap_or_default();
         return p.c("2", &format!("{o}{age}"));
     }
@@ -272,7 +308,9 @@ fn status(r: &Row, p: &Paint) -> String {
         "2",
         &format!(
             "updated {}",
-            s.last_ok_at.map(util::fmt_ago).unwrap_or_default()
+            s.last_ok_at
+                .map(|t| util::fmt_ago_at(t, now))
+                .unwrap_or_default()
         ),
     )
 }
@@ -421,7 +459,11 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
                 c1,
                 c2,
                 pad(&reset, 8),
-                if i == 0 { status(r, &p) } else { String::new() }
+                if i == 0 {
+                    status(r, &p, now)
+                } else {
+                    String::new()
+                }
             );
         }
         if let Some(s) = snap {
@@ -478,8 +520,9 @@ pub fn print_table(cfg: &Config, st: &State, include_hidden: bool) {
         });
         if let (Some((b, bl)), Some((c, cl))) = (best, current) {
             if b.acc.id != c.acc.id && *bl >= 15.0 && *bl >= cl + 10.0 {
-                let seen_note = if b.offline() { ", last seen" } else { "" };
-                tips.push(format!("{} ({bl:.0}% left{seen_note})", b.acc.label));
+                let note =
+                    offline_suffix(b.offline(), b.snap(), b.st.and_then(|s| s.last_ok_at), now);
+                tips.push(format!("{} ({bl:.0}% left{note})", b.acc.label));
             }
         }
     }
@@ -785,5 +828,66 @@ mod tests {
     fn truncate_zero_safe() {
         assert_eq!(truncate("hello", 0), "");
         assert_eq!(truncate("hello", 1), "…");
+    }
+
+    #[test]
+    fn offline_suffix_distinguishes_live_refilled_and_partial() {
+        let now = 1_000_000;
+        let refilled = Snapshot {
+            windows: vec![
+                Window {
+                    name: "5h".into(),
+                    used_pct: 0.0,
+                    detail: Some("estimated refilled since last check".into()),
+                    ..Default::default()
+                },
+                Window {
+                    name: "week".into(),
+                    used_pct: 0.0,
+                    detail: Some("estimated refilled since last check".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let partial = Snapshot {
+            windows: vec![
+                Window {
+                    name: "5h".into(),
+                    used_pct: 0.0,
+                    detail: Some("estimated refilled since last check".into()),
+                    ..Default::default()
+                },
+                Window {
+                    name: "week".into(),
+                    used_pct: 28.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(!is_estimated_refilled(false, Some(&refilled)));
+        assert_eq!(
+            offline_suffix(false, Some(&refilled), Some(now - 60), now),
+            ""
+        );
+
+        assert!(is_estimated_refilled(true, Some(&refilled)));
+        assert_eq!(
+            offline_suffix(true, Some(&refilled), Some(now - 4 * 86_400), now),
+            " · est. refilled (checked 4d 0h ago)"
+        );
+        assert_eq!(
+            offline_suffix(true, Some(&refilled), None, now),
+            " · est. refilled (cached)"
+        );
+
+        assert!(!is_estimated_refilled(true, Some(&partial)));
+        assert_eq!(
+            offline_suffix(true, Some(&partial), Some(now - 3 * 3600), now),
+            " · cached 3h 00m ago"
+        );
+        assert_eq!(offline_suffix(true, Some(&partial), None, now), " · cached");
     }
 }

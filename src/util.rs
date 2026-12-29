@@ -327,13 +327,17 @@ pub fn fmt_dur(secs: i64) -> String {
     }
 }
 
-pub fn fmt_ago(ts: i64) -> String {
-    let s = now().saturating_sub(ts);
+pub fn fmt_ago_at(ts: i64, now_ts: i64) -> String {
+    let s = now_ts.saturating_sub(ts);
     if s < 60 {
         "just now".into()
     } else {
         format!("{} ago", fmt_dur(s))
     }
+}
+
+pub fn fmt_ago(ts: i64) -> String {
+    fmt_ago_at(ts, now())
 }
 
 pub fn mask_email(e: &str) -> String {
@@ -444,6 +448,13 @@ mod tests {
         assert_eq!(fmt_dur(37 * 60), "37m");
         assert_eq!(fmt_dur(2 * 3600 + 14 * 60), "2h 14m");
         assert_eq!(fmt_dur(3 * 86_400 + 4 * 3600), "3d 4h");
+        assert_eq!(fmt_ago_at(1000, 1045), "just now");
+        assert_eq!(fmt_ago_at(1000, 1000 + 3 * 3600 + 12 * 60), "3h 12m ago");
+        assert_eq!(
+            fmt_ago_at(1000, 1000 + 4 * 86_400 + 15 * 3600),
+            "4d 15h ago"
+        );
+        assert_eq!(fmt_ago_at(2000, 1000), "just now");
     }
 
     #[test]
