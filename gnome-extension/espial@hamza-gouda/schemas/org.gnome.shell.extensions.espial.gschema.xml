@@ -26,6 +26,11 @@
       <default>true</default>
       <summary>Show free resets badge in top bar</summary>
     </key>
+    <key name="show-panel-tokens" type="b">
+      <default>false</default>
+      <summary>Show today's token count in top bar</summary>
+      <description>Optionally display a compact readout of today's cached token usage in the top panel.</description>
+    </key>
     <key name="show-pace-ticks" type="b">
       <default>true</default>
       <summary>Show even-pace markers on bars</summary>
@@ -45,6 +50,10 @@
     <key name="notify-auth" type="b">
       <default>true</default>
       <summary>Notify when an account needs signing in</summary>
+    </key>
+    <key name="notify-budget" type="b">
+      <default>true</default>
+      <summary>Notify when a configured daily usage budget is crossed</summary>
     </key>
     <key name="menu-max-height" type="i">
       <default>620</default>

@@ -8,14 +8,20 @@ import {
     activeUrgency,
     balanceLevel,
     bestPool,
+    budgetProgress,
     evenPace,
     fmtAgo,
     fmtAgoCompact,
     fmtBalance,
+    fmtDeltaPct,
     fmtDur,
+    fmtInt,
+    fmtShortDate,
     fmtTokens,
+    fmtTokensCompact,
     fmtUsdEstimate,
     forecastStatus,
+    formatUsageMarkdown,
     hasBalance,
     hasCachedQuota,
     hasQuota,
@@ -24,14 +30,20 @@ import {
     needsSignIn,
     offlineEstimateInfo,
     panelNumbers,
+    parseBudgetInput,
     pct,
     plainError,
     pools,
+    pricingCoverageNote,
     resets,
     resolveServices,
     selectBestAccount,
+    stackedSegmentWidths,
     switchRecommendations,
     usableResets,
+    usageProviderTag,
+    usageProviderTitle,
+    usageTodayCard,
     usageTodaySummary,
     windowOf,
 } from '../gnome-extension/espial@hamza-gouda/logic.js';
@@ -266,6 +278,8 @@ assert.equal(fmtUsdEstimate(-1), null);
 assert.equal(fmtUsdEstimate(Number.NaN), null);
 assert.equal(fmtUsdEstimate(0.004), '<$0.01');
 assert.equal(fmtUsdEstimate(4.823), '~$4.82');
+assert.equal(fmtUsdEstimate(1060.87), '~$1,060.87');
+assert.equal(fmtUsdEstimate(4119.01), '~$4,119.01');
 
 assert.equal(usageTodaySummary(null), null);
 assert.equal(usageTodaySummary({}), null);
@@ -413,5 +427,138 @@ const recsUrgentSmall = switchRecommendations(
     now
 );
 assert.equal(recsUrgentSmall.length, 1);
+
+assert.equal(recsUrgentSmall.length, 1);
+
+// Usage analytics helpers
+assert.equal(fmtTokensCompact(0), '0');
+assert.equal(fmtTokensCompact(999), '999');
+assert.equal(fmtTokensCompact(12_540), '12.5K');
+assert.equal(fmtTokensCompact(950_000), '950K');
+assert.equal(fmtTokensCompact(4_200_000), '4.2M');
+assert.equal(fmtTokensCompact(132_800_000), '133M');
+assert.equal(fmtTokensCompact(1_620_000_000), '1.6B');
+
+assert.equal(fmtInt(0), '0');
+assert.equal(fmtInt(1842), '1,842');
+assert.equal(fmtInt(1234567), '1,234,567');
+assert.equal(fmtInt(-4200), '-4,200');
+
+assert.equal(usageProviderTitle('antigravity'), 'Antigravity');
+assert.equal(usageProviderTag('antigravity'), 'AG');
+assert.equal(usageProviderTitle('claude'), 'Claude');
+assert.equal(usageProviderTag('codex'), 'Codex');
+
+assert.equal(fmtShortDate('2026-12-29', '2026-12-29'), 'Today');
+assert.equal(fmtShortDate('2026-12-25', '2026-12-29'), 'Dec 25');
+assert.equal(fmtShortDate('2026-01-03'), 'Jan 3');
+
+assert.deepEqual(fmtDeltaPct(null), {text: 'No prior baseline', cls: 'esp-subtle'});
+assert.deepEqual(fmtDeltaPct({delta_pct: 14.2, label: 'vs prior 7d'}), {text: '+14.2% vs prior 7d', cls: 'esp-warn-text'});
+assert.deepEqual(fmtDeltaPct({delta_pct: -6.1, label: 'vs 7d daily avg'}), {text: '-6.1% vs 7d daily avg', cls: 'esp-ok-text'});
+
+const budgetData = {
+    config: {daily_token_budget: 200_000_000, daily_cost_budget_usd: 20},
+    usage_today: {total_tokens: 180_000_000, week_total_tokens: 1_620_000_000, estimated_cost_usd: 24.5, cache_hit_pct: 91.4},
+};
+const bItems = budgetProgress(budgetData);
+assert.equal(bItems.length, 2);
+assert.equal(bItems[0].kind, 'token');
+assert.equal(bItems[0].level, 'warn');
+assert.equal(bItems[0].crossed, false);
+assert.equal(bItems[1].kind, 'cost');
+assert.equal(bItems[1].level, 'low');
+assert.equal(bItems[1].crossed, true);
+
+const cardBoth = usageTodayCard(budgetData);
+assert.equal(cardBoth.left, 'Today: 180.0M tok · 91% cache');
+assert.equal(cardBoth.right, '~$24.50 · 7d: 1.6B');
+assert.equal(cardBoth.budgetBar.level, 'low');
+
+const cardUnpriced = usageTodayCard({
+    usage_today: {total_tokens: 132_800_000, week_total_tokens: 1_620_000_000, estimated_cost_usd: null, cache_hit_pct: 91.4},
+});
+assert.equal(cardUnpriced.left, 'Today: 132.8M tok · 91% cache');
+assert.equal(cardUnpriced.right, '7d: 1.6B · Analytics');
+assert.equal(cardUnpriced.budgetBar, null);
+assert.equal(usageTodayCard({usage_today: {total_tokens: 0, week_total_tokens: 0}}), null);
+
+// Stacked segment widths always sum exactly to target width
+const segs = stackedSegmentWidths(
+    [
+        {id: 'a', value: 900},
+        {id: 'b', value: 1},
+        {id: 'c', value: 0},
+        {id: 'd', value: 99},
+    ],
+    396,
+    5
+);
+assert.equal(segs.find(s => s.id === 'c').width, 0);
+assert.ok(segs.find(s => s.id === 'b').width >= 5);
+assert.equal(segs.reduce((s, x) => s + x.width, 0), 396);
+assert.deepEqual(
+    stackedSegmentWidths([{id: 'a', value: 0}], 200),
+    [{id: 'a', value: undefined, width: 0}].map(({id, width}) => ({id, width}))
+);
+
+assert.equal(
+    pricingCoverageNote({
+        totals: {estimated_cost_usd: 14.8, unpriced_tokens: 0},
+        providers: [{key: 'claude', estimated_cost_usd: 14.8, unpriced_tokens: 0}],
+    }),
+    'Public API list est.'
+);
+assert.equal(
+    pricingCoverageNote({
+        totals: {estimated_cost_usd: null, unpriced_tokens: 5000},
+        providers: [{key: 'antigravity', estimated_cost_usd: null, unpriced_tokens: 5000}],
+    }),
+    'Unpriced models only'
+);
+assert.equal(
+    pricingCoverageNote({
+        totals: {estimated_cost_usd: 14.8, unpriced_tokens: 90000},
+        providers: [
+            {key: 'claude', estimated_cost_usd: 14.8, unpriced_tokens: 0},
+            {key: 'antigravity', estimated_cost_usd: null, unpriced_tokens: 90000},
+        ],
+    }),
+    'Claude priced · AG unpriced'
+);
+
+const mdOut = formatUsageMarkdown({
+    since: '2026-12-23',
+    until: '2026-12-29',
+    provider_filter: null,
+    comparison: {delta_pct: 12.5, label: 'vs prior 7d'},
+    cache_savings: {estimated_saved_usd: 8.4},
+    totals: {
+        total_tokens: 1_000_000,
+        requests: 42,
+        cache_read_tokens: 800_000,
+        cache_write_tokens: 100_000,
+        cache_hit_pct: 80.0,
+        estimated_cost_usd: 2.15,
+        unpriced_tokens: 0,
+    },
+    providers: [{key: 'claude', share_pct: 100.0, total_tokens: 1_000_000, cache_hit_pct: 80.0, estimated_cost_usd: 2.15, unpriced_tokens: 0}],
+    models: [{key: 'claude-sonnet-5-6', share_pct: 100.0, total_tokens: 1_000_000, cache_hit_pct: 80.0, estimated_cost_usd: 2.15}],
+    cost_disclaimer: 'API-equivalent estimate based on public list prices (not billed cost).',
+});
+assert.ok(mdOut.includes('## Espial Usage (2026-12-23 to 2026-12-29)'));
+assert.ok(mdOut.includes('+12.5% vs prior 7d'));
+assert.ok(mdOut.includes('claude-sonnet-5-6'));
+assert.ok(mdOut.includes('API-equivalent estimate'));
+
+assert.deepEqual(parseBudgetInput('token', ''), {ok: true, value: 'off'});
+assert.deepEqual(parseBudgetInput('token', '200M'), {ok: true, value: '200M'});
+assert.deepEqual(parseBudgetInput('token', '1.5B'), {ok: true, value: '1.5B'});
+assert.equal(parseBudgetInput('token', '-10').ok, false);
+assert.equal(parseBudgetInput('token', '5T').ok, false);
+assert.deepEqual(parseBudgetInput('cost', '$15.50'), {ok: true, value: '15.50'});
+assert.deepEqual(parseBudgetInput('cost', 'off'), {ok: true, value: 'off'});
+assert.equal(parseBudgetInput('cost', '0.001').ok, false);
+assert.equal(parseBudgetInput('cost', 'abc').ok, false);
 
 console.log('All Espial extension logic tests passed.');

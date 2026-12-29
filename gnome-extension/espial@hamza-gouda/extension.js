@@ -24,12 +24,20 @@ import {
     activeUrgency,
     balanceLevel,
     bestPool,
+    budgetProgress,
     evenPace,
     fmtAgo,
     fmtAgoCompact,
     fmtBalance,
+    fmtDeltaPct,
     fmtDur,
+    fmtInt,
+    fmtShortDate,
+    fmtTokens,
+    fmtTokensCompact,
+    fmtUsdEstimate,
     forecastStatus,
+    formatUsageMarkdown,
     hasBalance,
     hasCachedQuota,
     hasHeadroom,
@@ -42,12 +50,15 @@ import {
     pct,
     plainError,
     pools,
+    pricingCoverageNote,
     resets,
     resolveServices,
     selectBestAccount,
+    stackedSegmentWidths,
     switchRecommendations,
     usableResets,
-    usageTodaySummary,
+    usageProviderTitle,
+    usageTodayCard,
     windowOf,
 } from './logic.js';
 
@@ -60,6 +71,7 @@ const END = Clutter.ActorAlign.END;
 const START = Clutter.ActorAlign.START;
 const METER_W = 192;
 const TEXT_W = 428;
+const USAGE_INNER_W = 424;
 const FACT_LABEL_W = 84;
 
 const VBOX_PROPS = GObject.Object.find_property.call(St.BoxLayout, 'orientation')
@@ -213,8 +225,19 @@ class QuotaIndicator extends PanelMenu.Button {
         this._pendingRefresh = false;
         this._pendingLive = false;
         this._checking = false;
-        this._view = 'quota'; // 'quota' | 'settings'
+        this._view = 'quota'; // 'quota' | 'settings' | 'usage'
         this._lastRenderedView = 'quota';
+        this._usagePeriod = 'today'; // 'today' | 'week' | 'month'
+        this._usageProvider = null; // null | 'antigravity' | 'claude' | 'codex'
+        this._usageCache = new Map();
+        this._usageLoading = false;
+        this._usageError = null;
+        this._usageReqId = 0;
+        this._usageShowAllModels = false;
+        this._usageShowAllDays = false;
+        this._copiedTimer = 0;
+        this._copiedActive = false;
+        this._notifiedBudgetDate = new Map();
         this._expanded = new Set();
         this._seenLeft = new Map();
         this._seenError = new Map();
@@ -263,6 +286,7 @@ class QuotaIndicator extends PanelMenu.Button {
             } else {
                 this._stopUiTick();
                 this._view = 'quota';
+                this._copiedActive = false;
             }
         });
 
@@ -364,6 +388,11 @@ class QuotaIndicator extends PanelMenu.Button {
                     const name = f?.get_basename() ?? '';
                     if (name !== 'config.json' && name !== 'state.json' && name !== 'usage-cache.json')
                         return;
+                    if (name === 'usage-cache.json') {
+                        this._usageCache.clear();
+                        if (this.menu.isOpen && this._view === 'usage')
+                            this._loadUsageOverview(false);
+                    }
                     this._scheduleMonitorRefresh();
                 });
                 this._monitors.push({mon, sig});
@@ -584,6 +613,21 @@ class QuotaIndicator extends PanelMenu.Button {
             if (allowAuth && before === false && signIn)
                 this._notify(`${acc.id}/signin`, `${acc.label} needs signing in again`, 'Open Espial and click "Sign in again".');
         }
+
+        if (enabled && this._settings.get_boolean('notify-budget')) {
+            const utDate = data?.usage_today?.date ?? '';
+            if (utDate) {
+                for (const b of budgetProgress(data)) {
+                    if (b.crossed && this._notifiedBudgetDate.get(b.kind) !== utDate) {
+                        this._notifiedBudgetDate.set(b.kind, utDate);
+                        Main.notify(
+                            `${b.label} budget reached`,
+                            `Used ${b.usedText} of ${b.limitText} today (${b.pct}%).`
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------- top bar
@@ -738,6 +782,14 @@ class QuotaIndicator extends PanelMenu.Button {
             this._panelItems.add_child(warn);
             attention = true;
         }
+        if (this._settings.get_boolean('show-panel-tokens')) {
+            const tokToday = this._data?.usage_today?.total_tokens;
+            if (typeof tokToday === 'number' && Number.isFinite(tokToday) && tokToday > 0) {
+                const tokStr = fmtTokensCompact(tokToday);
+                this._panelItems.add_child(panelLabel(tokStr, 'esp-panel-tokens'));
+                a11ySummary.push(`Today ${tokStr} tokens`);
+            }
+        }
         this._icon.opacity = attention ? 255 : 195;
         this.accessible_name = a11ySummary.length ? `Espial: ${a11ySummary.join(', ')}` : 'Espial';
     }
@@ -789,6 +841,8 @@ class QuotaIndicator extends PanelMenu.Button {
 
         if (this._view === 'settings')
             this._renderSettingsBody(body, all);
+        else if (this._view === 'usage')
+            this._renderUsageBody(body);
         else
             this._renderQuotaBody(body, all, visible, now);
 
@@ -840,6 +894,29 @@ class QuotaIndicator extends PanelMenu.Button {
                 this._ext.openPreferences();
             });
             head.add_child(fullBtn);
+        } else if (this._view === 'usage') {
+            const backBtn = new St.Button({
+                style_class: 'esp-icon-btn',
+                child: new St.Icon({icon_name: 'go-previous-symbolic', icon_size: 16}),
+                accessible_name: 'Back to quota',
+                can_focus: true,
+            });
+            backBtn.connect('clicked', () => {
+                this._view = 'quota';
+                this._copiedActive = false;
+                this._renderMenu();
+            });
+            head.add_child(backBtn);
+            head.add_child(label('Usage', 'esp-title', {x_expand: true}));
+
+            const ov = this._currentUsageOverview();
+            let meta = '';
+            if (this._usageLoading)
+                meta = 'Loading…';
+            else if (ov?.since && ov?.until)
+                meta = ov.since === ov.until ? fmtShortDate(ov.until, ov.until) : `${fmtShortDate(ov.since)} – ${fmtShortDate(ov.until)}`;
+            if (meta)
+                head.add_child(label(meta, 'esp-tiny esp-subtle'));
         } else {
             head.add_child(new St.Icon({
                 gicon: this._espialIcon,
@@ -884,6 +961,54 @@ class QuotaIndicator extends PanelMenu.Button {
     _addFooter(all, visible) {
         if (this._view === 'settings' || this._missingBin)
             return;
+        if (this._view === 'usage') {
+            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const footItem = new PopupMenu.PopupBaseMenuItem({
+                reactive: false,
+                can_focus: false,
+                style_class: 'esp-footer-bar',
+            });
+            const row = new St.BoxLayout({x_expand: true, y_align: CENTER});
+            const ov = this._currentUsageOverview();
+
+            const copyInner = new St.BoxLayout({style_class: 'esp-btn-inner', y_align: CENTER});
+            copyInner.add_child(new St.Icon({
+                icon_name: this._copiedActive ? 'object-select-symbolic' : 'edit-copy-symbolic',
+                icon_size: 13,
+                y_align: CENTER,
+            }));
+            copyInner.add_child(label(this._copiedActive ? 'Copied' : 'Copy summary', 'esp-small esp-semi'));
+            const copyBtn = new St.Button({
+                child: copyInner,
+                style_class: 'esp-footer-btn esp-copy-btn',
+                accessible_name: 'Copy Markdown usage summary',
+                can_focus: true,
+                reactive: Boolean(ov),
+                opacity: ov ? 255 : 120,
+                y_align: CENTER,
+            });
+            copyBtn.connect('clicked', () => this._copyUsageSummary(ov));
+            row.add_child(copyBtn);
+
+            row.add_child(new St.Widget({x_expand: true}));
+
+            const refreshInner = new St.BoxLayout({style_class: 'esp-btn-inner', y_align: CENTER});
+            refreshInner.add_child(new St.Icon({icon_name: 'view-refresh-symbolic', icon_size: 13, y_align: CENTER}));
+            refreshInner.add_child(label(this._usageLoading ? 'Scanning…' : 'Refresh', 'esp-small esp-semi'));
+            const refreshBtn = new St.Button({
+                child: refreshInner,
+                style_class: 'esp-footer-btn esp-usage-refresh-btn',
+                accessible_name: 'Rescan local usage logs now',
+                can_focus: true,
+                y_align: CENTER,
+            });
+            refreshBtn.connect('clicked', () => this._loadUsageOverview(true));
+            row.add_child(refreshBtn);
+
+            footItem.add_child(row);
+            this.menu.addMenuItem(footItem);
+            return;
+        }
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const footItem = new PopupMenu.PopupBaseMenuItem({
             reactive: false,
@@ -1001,16 +1126,537 @@ class QuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    /** Compact single-line cached token summary ("Today: X.XM tok"). */
+    /** Reactive clickable token summary card opening the interactive Usage analytics view. */
     _addUsageTodayStrip(body) {
-        const summary = usageTodaySummary(this._data);
-        if (!summary)
+        const card = usageTodayCard(this._data);
+        if (!card)
             return;
-        const strip = new St.BoxLayout({style_class: 'esp-usage-strip', y_align: CENTER});
-        strip.add_child(label(summary.label, 'esp-tiny esp-semi esp-muted', {x_expand: true}));
-        if (summary.detail)
-            strip.add_child(label(summary.detail, 'esp-tiny esp-subtle'));
-        body.add_child(strip);
+        const inner = vbox({style_class: 'esp-usage-card-inner', x_expand: true});
+        const row = new St.BoxLayout({style_class: 'esp-usage-card-row', y_align: CENTER, x_expand: true});
+        row.add_child(label(card.left, 'esp-tiny esp-semi', {x_expand: true}));
+        if (card.right)
+            row.add_child(label(card.right, 'esp-tiny esp-subtle'));
+        row.add_child(new St.Icon({
+            icon_name: 'go-next-symbolic',
+            icon_size: 13,
+            style_class: 'esp-subtle',
+            y_align: CENTER,
+        }));
+        inner.add_child(row);
+
+        if (card.budgetBar) {
+            const trackW = USAGE_INNER_W;
+            const track = new St.Widget({
+                style_class: 'esp-budget-micro',
+                style: `width: ${trackW}px;`,
+                x_align: START,
+            });
+            const fillW = Math.max(4, Math.round((trackW * card.budgetBar.pct) / 100));
+            track.add_child(new St.Widget({
+                style_class: `esp-budget-micro-fill esp-bg-${card.budgetBar.level}`,
+                style: `width: ${fillW}px;`,
+            }));
+            inner.add_child(track);
+        }
+
+        const btn = new St.Button({
+            style_class: 'esp-usage-card',
+            child: inner,
+            accessible_name: 'Open token usage analytics',
+            can_focus: true,
+            x_expand: true,
+        });
+        btn.connect('clicked', () => this._openUsageView());
+        body.add_child(btn);
+    }
+
+    // ---------------------------------------------------- interactive usage analytics view
+
+    _usageKey(period = this._usagePeriod, provider = this._usageProvider) {
+        return `${period}|${provider ?? 'all'}`;
+    }
+
+    _currentUsageOverview() {
+        return this._usageCache.get(this._usageKey()) ?? null;
+    }
+
+    _openUsageView() {
+        this._view = 'usage';
+        this._usageShowAllModels = false;
+        this._usageShowAllDays = false;
+        this._copiedActive = false;
+        this._usageError = null;
+        const cached = this._currentUsageOverview();
+        if (!cached)
+            this._loadUsageOverview(false);
+        this._renderMenu();
+    }
+
+    _loadUsageOverview(forceScan) {
+        const key = this._usageKey();
+        if (!forceScan && this._usageCache.has(key)) {
+            this._usageLoading = false;
+            this._usageError = null;
+            if (this.menu.isOpen && this._view === 'usage')
+                this._renderMenu();
+            return;
+        }
+        const reqId = ++this._usageReqId;
+        this._usageLoading = true;
+        this._usageError = null;
+        if (this.menu.isOpen && this._view === 'usage')
+            this._renderMenu();
+
+        const args = ['report', '--overview', `--${this._usagePeriod}`, '--format', 'json'];
+        if (!forceScan)
+            args.push('--cached');
+        if (this._usageProvider)
+            args.push('--provider', this._usageProvider);
+
+        this._run(args, (ok, out, err) => {
+            if (reqId !== this._usageReqId)
+                return;
+            this._usageLoading = false;
+            try {
+                if (!ok)
+                    throw new Error(err?.trim() || 'command failed');
+                const parsed = JSON.parse(out || '{}');
+                if (forceScan)
+                    this._usageCache.clear();
+                this._usageCache.set(key, parsed);
+                this._usageError = null;
+                if (forceScan)
+                    this.refresh(false);
+            } catch (e) {
+                this._usageError = `Could not load usage analytics: ${e.message}`;
+            }
+            if (this.menu.isOpen && this._view === 'usage')
+                this._renderMenu();
+        });
+    }
+
+    _copyUsageSummary(overview) {
+        const md = formatUsageMarkdown(overview);
+        if (!md)
+            return;
+        try {
+            const clip = St.Clipboard.get_default();
+            clip.set_text(St.ClipboardType.CLIPBOARD, md);
+        } catch {
+            return;
+        }
+        this._copiedActive = true;
+        if (this._copiedTimer)
+            GLib.source_remove(this._copiedTimer);
+        this._copiedTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1800, () => {
+            this._copiedTimer = 0;
+            this._copiedActive = false;
+            if (this.menu.isOpen && this._view === 'usage')
+                this._renderMenu();
+            return GLib.SOURCE_REMOVE;
+        });
+        if (this.menu.isOpen && this._view === 'usage')
+            this._renderMenu();
+    }
+
+    _renderUsageBody(body) {
+        // 1. Period switcher pills
+        const periodSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
+        for (const [id, text] of [['today', 'Today'], ['week', '7d'], ['month', '30d']]) {
+            const active = this._usagePeriod === id;
+            const b = new St.Button({
+                label: text,
+                style_class: active
+                    ? `esp-seg-btn esp-seg-btn-active esp-period-${id}`
+                    : `esp-seg-btn esp-muted esp-period-${id}`,
+                accessible_name: `Show ${text} usage`,
+                x_expand: true,
+                can_focus: true,
+            });
+            b.connect('clicked', () => {
+                if (this._usagePeriod === id)
+                    return;
+                this._usagePeriod = id;
+                this._usageShowAllModels = false;
+                this._usageShowAllDays = false;
+                this._copiedActive = false;
+                this._usageError = null;
+                this._loadUsageOverview(false);
+            });
+            periodSeg.add_child(b);
+        }
+        body.add_child(periodSeg);
+
+        const ov = this._currentUsageOverview();
+
+        // 2. Provider filter chips (only providers with data in this period)
+        const availProviders = ov?.available_providers ?? [];
+        if (availProviders.length > 0 || this._usageProvider) {
+            const chipRow = new St.BoxLayout({style_class: 'esp-chip-row', y_align: CENTER});
+            const addChip = (id, text) => {
+                const active = this._usageProvider === id;
+                const slug = id ?? 'all';
+                const btn = new St.Button({
+                    label: text,
+                    style_class: active
+                        ? `esp-filter-chip esp-filter-chip-active esp-chip-${slug}`
+                        : `esp-filter-chip esp-chip-${slug}`,
+                    accessible_name: `Filter usage by ${text}`,
+                    can_focus: true,
+                });
+                btn.connect('clicked', () => {
+                    if (this._usageProvider === id)
+                        return;
+                    this._usageProvider = id;
+                    this._usageShowAllModels = false;
+                    this._copiedActive = false;
+                    this._usageError = null;
+                    this._loadUsageOverview(false);
+                });
+                chipRow.add_child(btn);
+            };
+            addChip(null, 'All');
+            for (const p of availProviders)
+                addChip(p, usageProviderTitle(p));
+            body.add_child(chipRow);
+        }
+
+        // 3. Loading / Error / Missing cache states
+        if (this._usageError) {
+            const errBox = vbox({style_class: 'esp-banner esp-banner-error'});
+            errBox.add_child(wrap(this._usageError, 'esp-small esp-low-text', TEXT_W - 24));
+            body.add_child(errBox);
+            return;
+        }
+        if (!ov) {
+            const loadingCard = vbox({style_class: 'esp-usage-section', style: 'padding: 16px 12px;'});
+            loadingCard.add_child(label('Loading usage analytics…', 'esp-small esp-muted'));
+            body.add_child(loadingCard);
+            return;
+        }
+        if (!ov.cache_present) {
+            const empty = vbox({style_class: 'esp-usage-section', style: 'padding: 14px 12px;'});
+            empty.add_child(label('No usage cache yet', 'esp-semi'));
+            empty.add_child(wrap('Scan local provider logs once to populate token analytics without touching prompt text or paths.', 'esp-tiny esp-muted', USAGE_INNER_W));
+            const scanBtn = new St.Button({
+                label: 'Scan local logs now',
+                style_class: 'esp-pill-btn',
+                x_align: START,
+                can_focus: true,
+            });
+            scanBtn.connect('clicked', () => this._loadUsageOverview(true));
+            empty.add_child(scanBtn);
+            body.add_child(empty);
+            return;
+        }
+
+        const tot = ov.totals ?? {};
+        const totalTok = tot.total_tokens ?? 0;
+        const delta = fmtDeltaPct(ov.comparison);
+        const costFmt = fmtUsdEstimate(tot.estimated_cost_usd);
+        const costValue = costFmt ?? (tot.unpriced_tokens > 0 ? 'Unpriced' : '—');
+        const hitValue = typeof tot.cache_hit_pct === 'number' ? `${tot.cache_hit_pct.toFixed(1)}%` : '—';
+        const stats = ov.stats ?? {};
+        const coverage = pricingCoverageNote(ov);
+
+        // 4. Headline 2x2 KPI Grid
+        const kpiW = Math.floor((TEXT_W - 8) / 2);
+        const makeKpi = (title, value, sub, subCls = 'esp-subtle') => {
+            const card = vbox({style_class: 'esp-kpi-card', style: `width: ${kpiW}px;`, x_expand: true});
+            card.add_child(label(title, 'esp-caption esp-muted'));
+            card.add_child(label(value, 'esp-kpi-value'));
+            card.add_child(label(sub, `esp-tiny ${subCls} esp-tnum`));
+            return card;
+        };
+        const kpiGrid = vbox({style_class: 'esp-kpi-grid'});
+        const kpiRow1 = new St.BoxLayout({style_class: 'esp-kpi-row'});
+        kpiRow1.add_child(makeKpi('TOTAL TOKENS', fmtTokens(totalTok), delta.text, delta.cls));
+        kpiRow1.add_child(makeKpi('API CALLS', fmtInt(tot.requests ?? 0), `${fmtTokens(stats.avg_tokens_per_request ?? 0)} avg / call`));
+        kpiGrid.add_child(kpiRow1);
+
+        const kpiRow2 = new St.BoxLayout({style_class: 'esp-kpi-row'});
+        kpiRow2.add_child(makeKpi('CACHE HIT', hitValue, `${fmtTokens(tot.cache_read_tokens ?? 0)} from cache`));
+        kpiRow2.add_child(makeKpi('EST. API VALUE', costValue, coverage, costFmt ? 'esp-subtle' : 'esp-muted'));
+        kpiGrid.add_child(kpiRow2);
+        body.add_child(kpiGrid);
+
+        // 5. Optional Daily Budgets card
+        const budgets = budgetProgress(this._data);
+        if (budgets.length) {
+            const bCard = vbox({style_class: 'esp-usage-section'});
+            bCard.add_child(label('DAILY BUDGETS', 'esp-caption esp-muted'));
+            for (const b of budgets) {
+                const head = new St.BoxLayout({style_class: 'esp-meter-head', y_align: CENTER});
+                head.add_child(label(b.label, 'esp-tiny esp-semi', {x_expand: true}));
+                head.add_child(label(`${b.usedText} / ${b.limitText} (${b.pct}%)`, `esp-tiny esp-tnum esp-${b.level}-text`));
+                bCard.add_child(head);
+                const track = new St.Widget({
+                    style_class: 'esp-bar-track',
+                    style: `width: ${USAGE_INNER_W}px;`,
+                    x_align: START,
+                });
+                const fw = Math.max(b.ratio > 0 ? 4 : 0, Math.round((USAGE_INNER_W * Math.min(1, b.ratio))));
+                if (fw > 0) {
+                    track.add_child(new St.Widget({
+                        style_class: `esp-budget-fill esp-bg-${b.level}`,
+                        style: `width: ${fw}px;`,
+                    }));
+                }
+                bCard.add_child(track);
+            }
+            body.add_child(bCard);
+        }
+
+        if (totalTok <= 0) {
+            const noneCard = vbox({style_class: 'esp-usage-section'});
+            noneCard.add_child(label('No activity in this window', 'esp-small esp-muted'));
+            const chartDays = this._usagePeriod === 'today' ? (ov.recent_7d ?? []) : (ov.daily ?? []);
+            if (chartDays.some(d => (d.total_tokens ?? 0) > 0))
+                body.add_child(this._buildDailyActivityCard(ov, chartDays));
+            body.add_child(noneCard);
+            return;
+        }
+
+        // 6. Token Composition Stacked Bar + Cache Savings Callout
+        const compCard = vbox({style_class: 'esp-usage-section'});
+        compCard.add_child(label('TOKEN COMPOSITION', 'esp-caption esp-muted'));
+        const segDefs = [
+            {id: 'cache_read', label: 'Cache read', value: tot.cache_read_tokens ?? 0, cls: 'esp-seg-cache-read'},
+            {id: 'input', label: 'Fresh input', value: tot.input_tokens ?? 0, cls: 'esp-seg-input'},
+            {id: 'cache_write', label: 'Cache write', value: tot.cache_write_tokens ?? 0, cls: 'esp-seg-cache-write'},
+            {id: 'output', label: 'Output', value: tot.output_tokens ?? 0, cls: 'esp-seg-output'},
+        ];
+        const segWidths = stackedSegmentWidths(segDefs, USAGE_INNER_W, 5);
+        const stackTrack = new St.BoxLayout({
+            style_class: 'esp-stack-track esp-stack-row',
+            style: `width: ${USAGE_INNER_W}px;`,
+            x_align: START,
+        });
+        segDefs.forEach((def, idx) => {
+            const w = segWidths[idx].width;
+            if (w > 0) {
+                stackTrack.add_child(new St.Widget({
+                    style_class: `esp-stack-seg ${def.cls}`,
+                    style: `width: ${w}px;`,
+                }));
+            }
+        });
+        compCard.add_child(stackTrack);
+
+        const legW = Math.floor((USAGE_INNER_W - 14) / 2);
+        for (const pair of [[segDefs[0], segDefs[1]], [segDefs[2], segDefs[3]]]) {
+            const lRow = new St.BoxLayout({style_class: 'esp-legend-row', x_align: START});
+            for (const def of pair) {
+                const item = new St.BoxLayout({style_class: 'esp-legend-item', style: `width: ${legW}px;`, y_align: CENTER});
+                item.add_child(new St.Widget({style_class: `esp-legend-dot ${def.cls}`, y_align: CENTER}));
+                item.add_child(label(def.label, 'esp-tiny esp-muted', {x_expand: true}));
+                const sp = totalTok > 0 ? ((def.value / totalTok) * 100).toFixed(1) : '0.0';
+                item.add_child(label(`${fmtTokens(def.value)} · ${sp}%`, 'esp-tiny esp-semi esp-tnum'));
+                lRow.add_child(item);
+            }
+            compCard.add_child(lRow);
+        }
+
+        const sav = ov.cache_savings ?? {};
+        if ((sav.cache_read_tokens ?? 0) > 0) {
+            const savedUsd = fmtUsdEstimate(sav.estimated_saved_usd);
+            const savText = savedUsd
+                ? `${fmtTokens(sav.cache_read_tokens)} from prompt cache · ${savedUsd} est. saved (priced models)`
+                : `${fmtTokens(sav.cache_read_tokens)} served from prompt cache instead of fresh input`;
+            const well = new St.Bin({style_class: 'esp-savings-well', x_expand: true, x_align: Clutter.ActorAlign.FILL});
+            well.set_child(wrap(savText, 'esp-tiny esp-ok-text esp-tnum', USAGE_INNER_W - 22, {x_align: START}));
+            compCard.add_child(well);
+        }
+        body.add_child(compCard);
+
+        // 7. Pace & Baseline Strip
+        const paceCard = vbox({style_class: 'esp-usage-section esp-pace-strip'});
+        paceCard.add_child(label('TREND & PACE', 'esp-caption esp-muted'));
+        const pRow1 = new St.BoxLayout({style_class: 'esp-pace-row', y_align: CENTER});
+        pRow1.add_child(label(delta.text, `esp-tiny esp-semi ${delta.cls} esp-tnum`, {x_expand: true}));
+        pRow1.add_child(label(`${stats.active_days ?? 0}/${stats.period_days ?? 1} active days`, 'esp-tiny esp-subtle esp-tnum'));
+        paceCard.add_child(pRow1);
+
+        const pRow2 = new St.BoxLayout({style_class: 'esp-pace-row', y_align: CENTER});
+        const peakTxt = stats.peak_day
+            ? `Peak: ${fmtShortDate(stats.peak_day.date, ov.until)} (${fmtTokens(stats.peak_day.total_tokens)})`
+            : 'Peak: —';
+        pRow2.add_child(label(peakTxt, 'esp-tiny esp-muted esp-tnum', {x_expand: true}));
+        pRow2.add_child(label(`Avg ${fmtTokens(stats.avg_tokens_per_active_day ?? 0)} / day`, 'esp-tiny esp-subtle esp-tnum'));
+        paceCard.add_child(pRow2);
+        body.add_child(paceCard);
+
+        // 8. Daily Activity Chart
+        const chartDays = this._usagePeriod === 'today' ? (ov.recent_7d ?? []) : (ov.daily ?? []);
+        if (chartDays.length)
+            body.add_child(this._buildDailyActivityCard(ov, chartDays));
+
+        // 9. By Provider
+        if ((ov.providers ?? []).length) {
+            const pCard = vbox({style_class: 'esp-usage-section'});
+            pCard.add_child(label('BY PROVIDER', 'esp-caption esp-muted'));
+            const maxP = Math.max(1, ...ov.providers.map(p => p.total_tokens ?? 0));
+            for (const p of ov.providers) {
+                const row = vbox({style_class: 'esp-model-row'});
+                const head = new St.BoxLayout({style_class: 'esp-model-head', y_align: CENTER});
+                head.add_child(label(usageProviderTitle(p.key), 'esp-small esp-semi', {x_expand: true}));
+                const pCost = fmtUsdEstimate(p.estimated_cost_usd) ?? 'unpriced';
+                const pHit = typeof p.cache_hit_pct === 'number' ? `${Math.round(p.cache_hit_pct)}% cache` : '—';
+                head.add_child(label(`${(p.share_pct ?? 0).toFixed(1)}% · ${fmtTokens(p.total_tokens ?? 0)} · ${pHit} · ${pCost}`, 'esp-tiny esp-muted esp-tnum'));
+                row.add_child(head);
+                const track = new St.Widget({style_class: 'esp-bar-track', style: `width: ${USAGE_INNER_W}px;`, x_align: START});
+                const fw = Math.max(p.total_tokens > 0 ? 4 : 0, Math.round((USAGE_INNER_W * (p.total_tokens ?? 0)) / maxP));
+                if (fw > 0)
+                    track.add_child(new St.Widget({style_class: 'esp-bar-fill esp-bar-fill-provider', style: `width: ${fw}px;`}));
+                row.add_child(track);
+                pCard.add_child(row);
+            }
+            body.add_child(pCard);
+        }
+
+        // 10. Top Models
+        if ((ov.models ?? []).length) {
+            const mCard = vbox({style_class: 'esp-usage-section'});
+            mCard.add_child(label('TOP MODELS', 'esp-caption esp-muted'));
+            const maxM = Math.max(1, ...ov.models.map(m => m.total_tokens ?? 0));
+            const shown = this._usageShowAllModels ? ov.models : ov.models.slice(0, 6);
+            for (const m of shown) {
+                const row = vbox({style_class: 'esp-model-row'});
+                const head = new St.BoxLayout({style_class: 'esp-model-head', y_align: CENTER});
+                const nameLbl = label(m.key, 'esp-tiny esp-semi', {x_expand: true});
+                nameLbl.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+                head.add_child(nameLbl);
+                const mCost = fmtUsdEstimate(m.estimated_cost_usd) ?? 'unpriced';
+                const mHit = typeof m.cache_hit_pct === 'number' ? `${Math.round(m.cache_hit_pct)}%` : '—';
+                head.add_child(label(`${fmtTokens(m.total_tokens ?? 0)} · ${mHit} · ${mCost}`, 'esp-tiny esp-muted esp-tnum'));
+                row.add_child(head);
+                const track = new St.Widget({style_class: 'esp-bar-track', style: `width: ${USAGE_INNER_W}px;`, x_align: START});
+                const fw = Math.max(m.total_tokens > 0 ? 4 : 0, Math.round((USAGE_INNER_W * (m.total_tokens ?? 0)) / maxM));
+                if (fw > 0)
+                    track.add_child(new St.Widget({style_class: 'esp-bar-fill esp-bar-fill-model', style: `width: ${fw}px;`}));
+                row.add_child(track);
+                mCard.add_child(row);
+            }
+            if (ov.models.length > 6) {
+                const toggleBtn = new St.Button({
+                    label: this._usageShowAllModels ? 'Show fewer' : `Show all ${ov.models.length} models`,
+                    style_class: 'esp-small-btn esp-muted',
+                    x_align: START,
+                    can_focus: true,
+                });
+                toggleBtn.connect('clicked', () => {
+                    this._usageShowAllModels = !this._usageShowAllModels;
+                    this._renderMenu();
+                });
+                mCard.add_child(toggleBtn);
+            }
+            if ((ov.unpriced_models ?? []).length > 0) {
+                mCard.add_child(wrap(
+                    'Internal models without public list prices are marked unpriced. Add optional overrides in ~/.config/espial/pricing.json.',
+                    'esp-tiny esp-subtle',
+                    USAGE_INNER_W
+                ));
+            }
+            body.add_child(mCard);
+        }
+    }
+
+    _buildDailyActivityCard(ov, days) {
+        const card = vbox({style_class: 'esp-usage-section'});
+        const title = this._usagePeriod === 'today' ? 'LAST 7 DAYS' : this._usagePeriod === 'month' ? '30-DAY ACTIVITY' : 'DAILY ACTIVITY';
+        const head = new St.BoxLayout({y_align: CENTER});
+        head.add_child(label(title, 'esp-caption esp-muted', {x_expand: true}));
+        head.add_child(label('Today / Peak highlighted', 'esp-tiny esp-subtle'));
+        card.add_child(head);
+
+        const maxDay = Math.max(1, ...days.map(d => d.total_tokens ?? 0));
+        const peakDate = ov.stats?.peak_day?.date ?? null;
+
+        if (this._usagePeriod === 'month' && days.length > 10) {
+            const histRow = new St.BoxLayout({style_class: 'esp-hist-wrap', y_align: END});
+            const chartSlice = days.slice(-30);
+            for (const d of chartSlice) {
+                const val = d.total_tokens ?? 0;
+                const isToday = d.key === ov.until;
+                const isPeak = peakDate === d.key && val > 0;
+                const col = vbox({
+                    style_class: 'esp-hist-col',
+                    style: 'height: 60px;',
+                    y_align: END,
+                });
+                col.add_child(new St.Widget({y_expand: true}));
+                if (val <= 0) {
+                    col.add_child(new St.Widget({
+                        style_class: 'esp-hist-bar-zero',
+                        x_align: CENTER,
+                    }));
+                } else {
+                    const h = Math.max(4, Math.round((val / maxDay) * 58));
+                    const fillCls = isToday ? 'esp-bar-fill-today' : isPeak ? 'esp-bar-fill-peak' : 'esp-bar-fill';
+                    col.add_child(new St.Widget({
+                        style_class: `esp-hist-bar ${fillCls}`,
+                        style: `height: ${h}px;`,
+                        x_align: CENTER,
+                    }));
+                }
+                histRow.add_child(col);
+            }
+            card.add_child(histRow);
+
+            const axis = new St.BoxLayout({style_class: 'esp-hist-axis'});
+            axis.add_child(label(fmtShortDate(chartSlice[0].key, ov.until), 'esp-tiny esp-subtle esp-tnum', {x_expand: true, x_align: START}));
+            axis.add_child(label(fmtShortDate(chartSlice[Math.floor(chartSlice.length / 2)].key, ov.until), 'esp-tiny esp-subtle esp-tnum', {x_expand: true, x_align: CENTER}));
+            axis.add_child(label(fmtShortDate(chartSlice[chartSlice.length - 1].key, ov.until), 'esp-tiny esp-subtle esp-tnum', {x_expand: true, x_align: END}));
+            card.add_child(axis);
+
+            const activeDays = [...days].reverse().filter(d => (d.total_tokens ?? 0) > 0);
+            const shownDays = this._usageShowAllDays ? activeDays : activeDays.slice(0, 6);
+            this._addDailyRows(card, shownDays, maxDay, ov.until, peakDate);
+            if (activeDays.length > 6) {
+                const moreBtn = new St.Button({
+                    label: this._usageShowAllDays ? 'Show fewer days' : `Show all ${activeDays.length} active days`,
+                    style_class: 'esp-small-btn esp-muted',
+                    x_align: START,
+                    can_focus: true,
+                });
+                moreBtn.connect('clicked', () => {
+                    this._usageShowAllDays = !this._usageShowAllDays;
+                    this._renderMenu();
+                });
+                card.add_child(moreBtn);
+            }
+        } else {
+            this._addDailyRows(card, days, maxDay, ov.until, peakDate);
+        }
+        return card;
+    }
+
+    _addDailyRows(card, rows, maxDay, todayYmd, peakDate) {
+        const barW = 176;
+        for (const d of rows) {
+            const val = d.total_tokens ?? 0;
+            const isToday = d.key === todayYmd;
+            const isPeak = peakDate === d.key && val > 0;
+            const row = new St.BoxLayout({style_class: 'esp-bar-row', y_align: CENTER});
+            row.add_child(label(
+                fmtShortDate(d.key, todayYmd),
+                isToday ? 'esp-tiny esp-semi esp-tnum' : 'esp-tiny esp-muted esp-tnum',
+                {style: 'width: 48px;'}
+            ));
+            const track = new St.Widget({style_class: 'esp-bar-track', style: `width: ${barW}px;`, y_align: CENTER});
+            if (val > 0) {
+                const fw = Math.max(4, Math.round((val / maxDay) * barW));
+                const fillCls = isToday ? 'esp-bar-fill-today' : isPeak ? 'esp-bar-fill-peak' : 'esp-bar-fill';
+                track.add_child(new St.Widget({style_class: `esp-bar-fill ${fillCls}`, style: `width: ${fw}px;`}));
+            }
+            row.add_child(track);
+            row.add_child(label(fmtTokens(val), 'esp-tiny esp-semi esp-tnum', {style: 'width: 56px; text-align: right;'}));
+            const hit = typeof d.cache_hit_pct === 'number' ? `${Math.round(d.cache_hit_pct)}%` : '—';
+            row.add_child(label(hit, 'esp-tiny esp-subtle esp-tnum', {style: 'width: 40px; text-align: right;'}));
+            const cost = fmtUsdEstimate(d.estimated_cost_usd) ?? (val > 0 ? 'unpriced' : '—');
+            row.add_child(label(cost, 'esp-tiny esp-muted esp-tnum', {style: 'width: 68px; text-align: right;'}));
+            card.add_child(row);
+        }
     }
 
     /** Switch suggestion banner: only when a multi-account service has a clearly roomier or more urgent option. */
@@ -1327,20 +1973,20 @@ class QuotaIndicator extends PanelMenu.Button {
                 }
                 const row = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
                 const title = w.name === '5h' ? '5-HOUR' : 'WEEKLY';
-                row.add_child(label(title, 'esp-caption esp-subtle', {style: `width: ${FACT_LABEL_W}px;`}));
+                row.add_child(label(title, 'esp-caption esp-subtle', {style: 'width: 62px;'}));
 
                 let when = 'No reset time';
                 if (w.left_pct >= 100)
                     when = 'Full';
                 else if (w.resets_at && !(hasErr && w.resets_at <= now))
                     when = `Resets ${fmtClock(w.resets_at)}`;
-                row.add_child(label(when, 'esp-tiny esp-muted', {style: 'width: 118px;'}));
+                row.add_child(label(when, 'esp-tiny esp-muted', {style: 'width: 96px;'}));
 
                 const f = forecast(w, now);
                 if (w.detail)
-                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 202, {x_expand: true}));
+                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted', TEXT_W - 208, {x_expand: true}));
                 else if (f && !acc.offline && !hasErr)
-                    row.add_child(wrap(f.text, `esp-tiny ${f.cls}`, TEXT_W - FACT_LABEL_W - 202, {x_expand: true}));
+                    row.add_child(wrap(f.text, `esp-tiny ${f.cls}`, TEXT_W - 208, {x_expand: true}));
                 box.add_child(row);
             }
 
@@ -1497,7 +2143,9 @@ class QuotaIndicator extends PanelMenu.Button {
         const toggles = [
             ['show-pace-ticks', 'Even-pace markers on bars'],
             ['show-panel-resets', 'Free resets badge in top bar'],
+            ['show-panel-tokens', "Today's tokens in top bar"],
             ['notifications-enabled', 'Desktop notifications'],
+            ['notify-budget', 'Daily usage budget alerts'],
         ];
         for (const [key, text] of toggles) {
             const row = new St.BoxLayout({style_class: 'esp-settings-row', y_align: CENTER});
@@ -1508,6 +2156,67 @@ class QuotaIndicator extends PanelMenu.Button {
             optCard.add_child(row);
         }
         body.add_child(optCard);
+
+        const budgetCard = vbox({style_class: 'esp-settings-card'});
+        budgetCard.add_child(label('DAILY BUDGETS (OPTIONAL)', 'esp-caption esp-muted'));
+        const curTokBudget = this._data?.config?.daily_token_budget ?? null;
+        const curCostBudget = this._data?.config?.daily_cost_budget_usd ?? null;
+
+        budgetCard.add_child(label(
+            curTokBudget ? `Token limit (current: ${fmtTokens(curTokBudget)})` : 'Token limit (off)',
+            'esp-tiny esp-subtle'
+        ));
+        const tokSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
+        for (const [val, text] of [[null, 'Off'], [100_000_000, '100M'], [250_000_000, '250M'], [500_000_000, '500M']]) {
+            const active = curTokBudget === val;
+            const b = new St.Button({
+                label: text,
+                style_class: active ? 'esp-seg-btn esp-seg-btn-active' : 'esp-seg-btn esp-muted',
+                accessible_name: `Daily token budget: ${text}`,
+                x_expand: true,
+                can_focus: true,
+            });
+            b.connect('clicked', () => this._setBudget('token', val ? text : 'off', val));
+            tokSeg.add_child(b);
+        }
+        budgetCard.add_child(tokSeg);
+
+        budgetCard.add_child(label(
+            curCostBudget ? `API est. cost limit (current: $${curCostBudget.toFixed(2)})` : 'API est. cost limit (off)',
+            'esp-tiny esp-subtle',
+            {style: 'padding-top: 2px;'}
+        ));
+        const costSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
+        for (const [val, text] of [[null, 'Off'], [10, '$10'], [25, '$25'], [50, '$50']]) {
+            const active = curCostBudget !== null && val !== null && Math.abs(curCostBudget - val) < 0.005 || (curCostBudget === null && val === null);
+            const b = new St.Button({
+                label: text,
+                style_class: active ? 'esp-seg-btn esp-seg-btn-active' : 'esp-seg-btn esp-muted',
+                accessible_name: `Daily API cost budget: ${text}`,
+                x_expand: true,
+                can_focus: true,
+            });
+            b.connect('clicked', () => this._setBudget('cost', val ? String(val) : 'off', val));
+            costSeg.add_child(b);
+        }
+        budgetCard.add_child(costSeg);
+        body.add_child(budgetCard);
+    }
+
+    _setBudget(kind, cliArg, nextVal) {
+        const sub = kind === 'token' ? 'set-token-budget' : 'set-cost-budget';
+        const field = kind === 'token' ? 'daily_token_budget' : 'daily_cost_budget_usd';
+        if (this._data?.config)
+            this._data.config[field] = nextVal;
+        if (this.menu.isOpen)
+            this._renderMenu();
+        this._run(['config', sub, cliArg], (ok, _out, err) => {
+            if (!ok) {
+                Main.notify('Espial', `Couldn't update daily budget: ${(err || 'command failed').trim()}`);
+            }
+            this._usageCache.clear();
+            this.refresh(false);
+        });
     }
 
     _setAccountHidden(acc, hidden) {
@@ -1559,6 +2268,11 @@ class QuotaIndicator extends PanelMenu.Button {
             GLib.source_remove(this._scrollIdleId);
             this._scrollIdleId = 0;
         }
+        if (this._copiedTimer) {
+            GLib.source_remove(this._copiedTimer);
+            this._copiedTimer = 0;
+        }
+        this._usageCache.clear();
         for (const {mon, sig} of this._monitors) {
             mon.disconnect(sig);
             mon.cancel();

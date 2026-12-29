@@ -55,6 +55,16 @@
   background-color: rgba(120, 174, 237, 0.16);
 }
 
+.esp-panel-tokens {
+  font-size: 0.90em;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: rgba(255, 255, 255, 0.78);
+  padding: 1px 6px;
+  border-radius: 99px;
+  background-color: rgba(255, 255, 255, 0.09);
+}
+
 /* Bright high-contrast colors for the GNOME top bar (always dark panel) */
 .esp-ok { color: #57e389; }
 .esp-warn { color: #ffb84d; }
@@ -213,6 +223,172 @@
   font-feature-settings: "tnum";
 }
 
+.esp-usage-card {
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-feature-settings: "tnum";
+  transition-duration: 180ms;
+}
+
+.esp-usage-card-inner {
+  spacing: 5px;
+}
+
+.esp-usage-card-row {
+  spacing: 8px;
+}
+
+.esp-budget-micro {
+  border-radius: 99px;
+  height: 3px;
+}
+
+.esp-budget-micro-fill {
+  border-radius: 99px;
+  height: 3px;
+}
+
+/* ---- Usage Analytics View ---- */
+.esp-usage-section {
+  border-radius: 12px;
+  padding: 9px 12px;
+  spacing: 6px;
+}
+
+.esp-chip-row {
+  spacing: 6px;
+}
+
+.esp-filter-chip {
+  font-size: 0.79em;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 99px;
+  transition-duration: 160ms;
+}
+
+.esp-kpi-grid {
+  spacing: 8px;
+}
+
+.esp-kpi-row {
+  spacing: 8px;
+}
+
+.esp-kpi-card {
+  border-radius: 11px;
+  padding: 8px 10px;
+  spacing: 2px;
+}
+
+.esp-kpi-value {
+  font-size: 1.24em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.esp-stack-track {
+  border-radius: 6px;
+  height: 10px;
+}
+
+.esp-stack-seg {
+  height: 10px;
+}
+
+.esp-stack-row {
+  spacing: 0;
+}
+
+.esp-legend-row {
+  spacing: 10px;
+}
+
+.esp-legend-item {
+  spacing: 6px;
+}
+
+.esp-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+}
+
+.esp-savings-well {
+  border-radius: 8px;
+  padding: 7px 10px;
+  spacing: 4px;
+}
+
+.esp-pace-strip {
+  spacing: 6px;
+}
+
+.esp-pace-row {
+  spacing: 8px;
+}
+
+.esp-bar-row {
+  spacing: 8px;
+}
+
+.esp-bar-track {
+  border-radius: 99px;
+  height: 7px;
+}
+
+.esp-bar-fill {
+  border-radius: 99px;
+  height: 7px;
+}
+
+.esp-budget-fill {
+  border-radius: 99px;
+  height: 7px;
+}
+
+.esp-hist-wrap {
+  spacing: 4px;
+  padding-top: 4px;
+}
+
+.esp-hist-col {
+  width: 10px;
+  height: 60px;
+}
+
+.esp-hist-bar {
+  width: 10px;
+  border-radius: 3px 3px 1px 1px;
+}
+
+.esp-hist-bar-zero {
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+}
+
+.esp-hist-axis {
+  spacing: 8px;
+}
+
+.esp-model-row {
+  spacing: 4px;
+}
+
+.esp-model-head {
+  spacing: 8px;
+}
+
+.esp-offline-note {
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+
+.esp-tnum {
+  font-feature-settings: "tnum";
+}
+
 /* ---- Expandable Details Drawer ---- */
 .esp-details {
   border-radius: 10px;
@@ -320,8 +496,10 @@
 .esp-dark .esp-icon-btn:focus,
 .esp-dark .esp-pill-btn:focus,
 .esp-dark .esp-small-btn:focus,
-.esp-dark .esp-footer-btn:focus {
-  box-shadow: inset 0 0 0 2px #78aeed;
+.esp-dark .esp-footer-btn:focus,
+.esp-dark .esp-usage-card:focus,
+.esp-dark .esp-filter-chip:focus {
+  box-shadow: inset 0 0 0 2px #d2b88e;
 }
 
 .esp-dark .esp-divider {
@@ -346,6 +524,16 @@
 .esp-dark .esp-badge-perk {
   background-color: rgba(120, 174, 237, 0.16);
   color: #78aeed;
+}
+
+.esp-dark .esp-badge-muted {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.esp-dark .esp-offline-note {
+  background-color: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .esp-dark .esp-track { background-color: rgba(255, 255, 255, 0.14); }
@@ -393,6 +581,63 @@
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
+.esp-dark .esp-usage-card {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.90);
+}
+
+.esp-dark .esp-usage-card:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+  border-color: rgba(210, 184, 142, 0.36);
+}
+
+.esp-dark .esp-usage-section,
+.esp-dark .esp-kpi-card {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.esp-dark .esp-filter-chip {
+  background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.esp-dark .esp-filter-chip:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.esp-dark .esp-filter-chip-active {
+  background-color: rgba(210, 184, 142, 0.22);
+  border-color: rgba(210, 184, 142, 0.55);
+  color: #f3ecee;
+}
+
+.esp-dark .esp-stack-track,
+.esp-dark .esp-bar-track,
+.esp-dark .esp-budget-micro {
+  background-color: rgba(255, 255, 255, 0.11);
+}
+
+.esp-dark .esp-seg-cache-read { background-color: #33d17a; }
+.esp-dark .esp-seg-input { background-color: #d4a259; }
+.esp-dark .esp-seg-cache-write { background-color: #78aeed; }
+.esp-dark .esp-seg-output { background-color: #d66b79; }
+
+.esp-dark .esp-bar-fill { background-color: rgba(255, 255, 255, 0.42); }
+.esp-dark .esp-bar-fill-today { background-color: #d66b79; }
+.esp-dark .esp-bar-fill-peak { background-color: #d2b88e; }
+.esp-dark .esp-bar-fill-provider { background-color: #d2b88e; }
+.esp-dark .esp-bar-fill-model { background-color: #78aeed; }
+.esp-dark .esp-hist-bar-zero { background-color: rgba(255, 255, 255, 0.16); }
+
+.esp-dark .esp-savings-well {
+  background-color: rgba(51, 209, 122, 0.09);
+  border: 1px solid rgba(51, 209, 122, 0.20);
+}
+
 .esp-dark .esp-icon-btn:hover,
 .esp-dark .esp-icon-btn:focus,
 .esp-dark .esp-footer-btn:hover,
@@ -428,7 +673,8 @@
 }
 
 .esp-dark .esp-seg-btn-active {
-  background-color: rgba(255, 255, 255, 0.18);
+  background-color: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .esp-dark .esp-switch {
@@ -474,8 +720,10 @@
 .esp-light .esp-icon-btn:focus,
 .esp-light .esp-pill-btn:focus,
 .esp-light .esp-small-btn:focus,
-.esp-light .esp-footer-btn:focus {
-  box-shadow: inset 0 0 0 2px #1c71d8;
+.esp-light .esp-footer-btn:focus,
+.esp-light .esp-usage-card:focus,
+.esp-light .esp-filter-chip:focus {
+  box-shadow: inset 0 0 0 2px #7a1f2b;
 }
 
 .esp-light .esp-divider {
@@ -500,6 +748,16 @@
 .esp-light .esp-badge-perk {
   background-color: rgba(21, 91, 181, 0.12);
   color: #155bb5;
+}
+
+.esp-light .esp-badge-muted {
+  background-color: rgba(0, 0, 0, 0.055);
+  color: rgba(0, 0, 0, 0.60);
+}
+
+.esp-light .esp-offline-note {
+  background-color: rgba(0, 0, 0, 0.035);
+  border: 1px solid rgba(0, 0, 0, 0.08);
 }
 
 .esp-light .esp-track { background-color: rgba(0, 0, 0, 0.13); }
@@ -545,6 +803,63 @@
 .esp-light .esp-usage-strip {
   background-color: rgba(0, 0, 0, 0.03);
   border: 1px solid rgba(0, 0, 0, 0.07);
+}
+
+.esp-light .esp-usage-card {
+  background-color: rgba(0, 0, 0, 0.03);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  color: rgba(0, 0, 0, 0.88);
+}
+
+.esp-light .esp-usage-card:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+  border-color: rgba(122, 31, 43, 0.32);
+}
+
+.esp-light .esp-usage-section,
+.esp-light .esp-kpi-card {
+  background-color: rgba(0, 0, 0, 0.03);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+}
+
+.esp-light .esp-filter-chip {
+  background-color: rgba(0, 0, 0, 0.055);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  color: rgba(0, 0, 0, 0.74);
+}
+
+.esp-light .esp-filter-chip:hover {
+  background-color: rgba(0, 0, 0, 0.10);
+  color: rgba(0, 0, 0, 0.92);
+}
+
+.esp-light .esp-filter-chip-active {
+  background-color: rgba(122, 31, 43, 0.12);
+  border-color: rgba(122, 31, 43, 0.45);
+  color: #631722;
+}
+
+.esp-light .esp-stack-track,
+.esp-light .esp-bar-track,
+.esp-light .esp-budget-micro {
+  background-color: rgba(0, 0, 0, 0.10);
+}
+
+.esp-light .esp-seg-cache-read { background-color: #26a269; }
+.esp-light .esp-seg-input { background-color: #9a6700; }
+.esp-light .esp-seg-cache-write { background-color: #1c71d8; }
+.esp-light .esp-seg-output { background-color: #9e2a47; }
+
+.esp-light .esp-bar-fill { background-color: rgba(0, 0, 0, 0.32); }
+.esp-light .esp-bar-fill-today { background-color: #7a1f2b; }
+.esp-light .esp-bar-fill-peak { background-color: #8c6522; }
+.esp-light .esp-bar-fill-provider { background-color: #8c6522; }
+.esp-light .esp-bar-fill-model { background-color: #1c71d8; }
+.esp-light .esp-hist-bar-zero { background-color: rgba(0, 0, 0, 0.14); }
+
+.esp-light .esp-savings-well {
+  background-color: rgba(38, 162, 105, 0.09);
+  border: 1px solid rgba(38, 162, 105, 0.24);
 }
 
 .esp-light .esp-icon-btn:hover,

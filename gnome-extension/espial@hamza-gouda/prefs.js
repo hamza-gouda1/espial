@@ -8,7 +8,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-import {accountSourceLabel, resolveServices} from './logic.js';
+import {accountSourceLabel, fmtTokensCompact, parseBudgetInput, resolveServices} from './logic.js';
 
 const PANEL_POSITIONS = [
     {id: 'center', label: 'Center (left of clock)'},
@@ -221,6 +221,14 @@ export default class EspialPreferences extends ExtensionPreferences {
         settings.bind('show-panel-resets', resetsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         barGroup.add(resetsRow);
 
+        const tokensRow = new Adw.SwitchRow({
+            title: "Show today's token count",
+            subtitle: 'Display a compact readout of today’s cached token usage in the top bar',
+            use_markup: false,
+        });
+        settings.bind('show-panel-tokens', tokensRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        barGroup.add(tokensRow);
+
         const menuGroup = new Adw.PreferencesGroup({
             title: 'Menu',
         });
@@ -283,6 +291,7 @@ export default class EspialPreferences extends ExtensionPreferences {
             {key: 'notify-low-quota', title: 'Low & empty quota alerts', subtitle: 'Warn below 20%, below 5%, and at 0%'},
             {key: 'notify-resets', title: 'Quota reset & expiring free resets', subtitle: 'Alert on refills and resets expiring soon'},
             {key: 'notify-auth', title: 'Sign-in required alerts', subtitle: 'Alert when an account session expires'},
+            {key: 'notify-budget', title: 'Daily usage budget alerts', subtitle: 'Notify once per day when a configured token or cost budget is crossed'},
         ];
         for (const item of subNotifs) {
             const row = new Adw.SwitchRow({
@@ -674,6 +683,69 @@ export default class EspialPreferences extends ExtensionPreferences {
             daemonRow.add_suffix(restartBtn);
             pollGroup.add(daemonRow);
             refreshDaemonState();
+
+            const budgetGroup = new Adw.PreferencesGroup({
+                title: 'Daily Usage Budgets (Optional)',
+                description: 'Disabled by default. Track daily token burn or API-equivalent cost in the Usage view and optional notifications.',
+            });
+            page.add(budgetGroup);
+            renderedGroups.push(budgetGroup);
+
+            const curTokBudget = data.config?.daily_token_budget ?? null;
+            const tokBudgetRow = new Adw.EntryRow({
+                title: 'Daily token budget (e.g. 200M, 1.5B, or off)',
+                text: curTokBudget ? fmtTokensCompact(curTokBudget) : '',
+                show_apply_button: true,
+                use_markup: false,
+            });
+            tokBudgetRow.connect('apply', async () => {
+                const check = parseBudgetInput('token', tokBudgetRow.text);
+                if (!check.ok) {
+                    toast(check.error);
+                    return;
+                }
+                tokBudgetRow.sensitive = false;
+                try {
+                    await runAsync(bin, ['config', 'set-token-budget', check.value], cancellable, procs);
+                    tokBudgetRow.text = check.value === 'off' ? '' : check.value;
+                    toast(check.value === 'off' ? 'Daily token budget disabled' : `Daily token budget set to ${check.value}`);
+                } catch (e) {
+                    if (!isCancelled(e))
+                        toast(`Update failed: ${e.message}`);
+                } finally {
+                    if (!cancellable.is_cancelled())
+                        tokBudgetRow.sensitive = true;
+                }
+            });
+            budgetGroup.add(tokBudgetRow);
+
+            const curCostBudget = data.config?.daily_cost_budget_usd ?? null;
+            const costBudgetRow = new Adw.EntryRow({
+                title: 'Daily API-est. cost budget in USD (e.g. 15.00 or off)',
+                text: typeof curCostBudget === 'number' && Number.isFinite(curCostBudget) ? curCostBudget.toFixed(2) : '',
+                show_apply_button: true,
+                use_markup: false,
+            });
+            costBudgetRow.connect('apply', async () => {
+                const check = parseBudgetInput('cost', costBudgetRow.text);
+                if (!check.ok) {
+                    toast(check.error);
+                    return;
+                }
+                costBudgetRow.sensitive = false;
+                try {
+                    await runAsync(bin, ['config', 'set-cost-budget', check.value], cancellable, procs);
+                    costBudgetRow.text = check.value === 'off' ? '' : Number(check.value).toFixed(2);
+                    toast(check.value === 'off' ? 'Daily cost budget disabled' : `Daily cost budget set to $${Number(check.value).toFixed(2)}`);
+                } catch (e) {
+                    if (!isCancelled(e))
+                        toast(`Update failed: ${e.message}`);
+                } finally {
+                    if (!cancellable.is_cancelled())
+                        costBudgetRow.sensitive = true;
+                }
+            });
+            budgetGroup.add(costBudgetRow);
 
             const mcpGroup = new Adw.PreferencesGroup({
                 title: 'AI Agents (MCP)',
