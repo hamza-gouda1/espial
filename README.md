@@ -106,8 +106,8 @@ Full tool schemas and threat model: [docs/AGENT_API.md](docs/AGENT_API.md).
 ## GNOME Shell Extension (GNOME 45–49)
 
 - **Top bar:** Shows each visible service's roomiest account (`5h/week%`, `min%`, compact `dots`, or `icon`-only), usable free resets (`↺N`), and sign-in alerts (`⚠N`). Rate-limited `0%` accounts display `0%` cleanly rather than a false error icon; transient network glitches fall back to muted cached numbers.
-- **Popup menu:** Fixed header (`Espial`, last updated time, manual check `⟳`, inline Quick Settings `⚙`), recommended switch & expiring reset banners, grouped provider cards with dual `5-hour` and `Weekly` meters, even-pace markers, and expandable burn-rate forecasts (`"At this pace, empty today 16:40"`).
-- **Visibility & Preferences:** Hide or show individual accounts or whole services (e.g., `espial hide glm`) from the inline Settings panel, the native GTK 4 / Libadwaita Preferences window, or the CLI. Hidden accounts are omitted from the top bar, menu, alerts, and background polling without deleting credentials.
+- **Popup menu:** Fixed header (`Espial`, last updated time, manual check `⟳`, inline Quick Settings `⚙`), recommended switch & expiring reset banners (clearly distinguishing `est. refilled` vs `cached` offline accounts plus active depleting pace urgency), a clickable token usage card opening the interactive **`Usage` analytics view** (`Today`/`7d`/`30d`, provider chips, 2×2 KPIs, composition stacked bar, cache savings, daily bar/histogram charts, provider/model splits, `Copy summary`, and `Refresh`), grouped provider cards with dual `5-hour` and `Weekly` meters, even-pace markers, and expandable burn-rate forecasts (`"At this pace, empty today 16:40"`).
+- **Visibility, Budgets & Preferences:** Hide or show individual accounts or whole services (e.g., `espial hide glm`), configure optional daily token or API-equivalent cost budgets (`config.json` / `espial config`), and optionally show today's compact token count in the top bar (off by default). Hidden accounts are omitted from the top bar, menu, alerts, and background polling without deleting credentials.
 - **Instant updates:** Reads cached state via `espial --json --cached --all` and watches `~/.config/espial` and `~/.local/share/espial` with `Gio.FileMonitor`.
 
 ## Installation
@@ -176,7 +176,12 @@ espial rename <id> "Label"     rename an account
 espial hide <id|service>       hide an account or service (e.g. glm)
 espial show <id|service>       show a hidden account or service
 espial remove <id>             remove an account
-espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
+espial report [--today|--week|--month|--since YYYY-MM-DD]
+              [--overview | --by day|model|provider] [--format table|json|csv|md]
+              [--provider claude|codex|antigravity] [--cached]
+                               local token usage & API-equivalent cost overview
+espial config [--json | set-interval <secs> | set-pools <all|gemini|both> |
+               set-token-budget <N|off> | set-cost-budget <USD|off>]
 espial doctor [--json]         verify config, permissions, providers, daemon, and extension
 
 espial daemon [--interval 300] run background polling loop
