@@ -657,7 +657,17 @@ impl Server {
         args: &Map<String, Value>,
         now: i64,
     ) -> Result<Outcome, InvalidParam> {
-        reject_unknown_keys(args, &["period", "since", "group_by", "provider", "limit"])?;
+        reject_unknown_keys(
+            args,
+            &[
+                "period",
+                "since",
+                "group_by",
+                "provider",
+                "limit",
+                "include_overview",
+            ],
+        )?;
 
         let period_opt = match args.get("period") {
             None | Some(Value::Null) => None,
@@ -722,6 +732,7 @@ impl Server {
         };
 
         let limit = opt_i64_range(args, "limit", 1, 100)?.unwrap_or(50) as usize;
+        let include_overview = opt_bool(args, "include_overview")?.unwrap_or(false);
         let cache = usage::load_cache_readonly(&usage::cache_path());
         let pricing = PricingTable::load_or_default();
         Ok(Outcome::Ok(build_usage_report_payload(
@@ -731,6 +742,7 @@ impl Server {
             group_by,
             provider,
             limit,
+            include_overview,
             now,
         )))
     }
@@ -981,6 +993,10 @@ fn tool_definitions(allow_live: bool) -> Value {
                         "minimum": 1,
                         "maximum": 100,
                         "description": "Maximum number of rows to return (default 50, max 100)"
+                    },
+                    "include_overview": {
+                        "type": "boolean",
+                        "description": "Include full daily, provider, and model overview breakdowns alongside period comparison and cache savings (default false)"
                     }
                 }
             },
@@ -1387,6 +1403,7 @@ fn sanitize_usage_key(s: &str) -> String {
     sanitize_text(s, 80)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_usage_report_payload(
     cache: Option<&usage::UsageCache>,
     pricing: &PricingTable,
@@ -1394,12 +1411,36 @@ fn build_usage_report_payload(
     group_by: GroupBy,
     provider: Option<UsageProvider>,
     limit: usize,
+    include_overview: bool,
     now: i64,
 ) -> Value {
     let report = usage::build_report(cache, pricing, period, group_by, provider, now);
     let mut payload = usage::report_to_json(&report, Some(limit), sanitize_usage_key);
+    let overview = usage::build_overview(cache, pricing, period, provider, now);
+    let ov_json = usage::overview_to_json(&overview, Some(limit), sanitize_usage_key);
+    let unpriced_cap = limit.min(50);
+    let unpriced_models: Vec<Value> = ov_json["unpriced_models"]
+        .as_array()
+        .map(|arr| arr.iter().take(unpriced_cap).cloned().collect())
+        .unwrap_or_default();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("source".into(), json!("cache"));
+        obj.insert("comparison".into(), ov_json["comparison"].clone());
+        obj.insert("cache_savings".into(), ov_json["cache_savings"].clone());
+        obj.insert("stats".into(), ov_json["stats"].clone());
+        obj.insert("unpriced_models".into(), Value::Array(unpriced_models));
+        if include_overview {
+            obj.insert(
+                "overview".into(),
+                json!({
+                    "available_providers": ov_json["available_providers"].clone(),
+                    "daily": ov_json["daily"].clone(),
+                    "recent_7d": ov_json["recent_7d"].clone(),
+                    "providers": ov_json["providers"].clone(),
+                    "models": ov_json["models"].clone(),
+                }),
+            );
+        }
         if !report.cache_present {
             obj.insert(
                 "note".into(),
@@ -2599,12 +2640,18 @@ mod tests {
             GroupBy::Model,
             None,
             1,
+            true,
             now,
         );
         assert_eq!(payload["source"], "cache");
         assert_eq!(payload["truncated"], true);
         assert_eq!(payload["total_rows"], 2);
         assert_eq!(payload["rows"].as_array().unwrap().len(), 1);
+        assert!(payload["comparison"].is_object());
+        assert!(payload["cache_savings"].is_object());
+        assert!(payload["stats"].is_object());
+        assert!(payload["unpriced_models"].is_array());
+        assert_eq!(payload["overview"]["models"].as_array().unwrap().len(), 1);
         let s = payload.to_string();
         assert!(!s.contains('\x1b'));
         assert!(!s.contains("sk-secret123456"));

@@ -51,7 +51,7 @@ USAGE
   espial recommend [--provider <id>] [--json]
                              rank usable accounts by remaining quota or balance
   espial report [--today|--week|--month|--since YYYY-MM-DD]
-                [--by day|model|provider] [--format table|json|csv|md]
+                [--overview | --by day|model|provider] [--format table|json|csv|md]
                 [--provider claude|codex|antigravity] [--cached]
                              local token usage & API-equivalent cost estimate
   espial list                accounts and where their logins live
@@ -59,7 +59,8 @@ USAGE
   espial hide <id|service>   hide an account or service (e.g. glm) from display & polling
   espial show <id|service>   show a previously hidden account or service
   espial remove <id>
-  espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]
+  espial config [--json | set-interval <secs> | set-pools <all|gemini|both> |
+                 set-token-budget <N|off> | set-cost-budget <USD|off>]
   espial doctor [--json]     verify config, permissions, providers, daemon, and extension
 
   espial daemon [--interval SECS]   keep checking in the foreground (default 300 s)
@@ -971,16 +972,467 @@ fn render_report_md(report: &UsageReport) {
     }
 }
 
+fn fmt_compact_tokens(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 999_950 {
+        return format!("{:.1}K", n as f64 / 1_000.0);
+    }
+    if n < 999_950_000 {
+        return format!("{:.1}M", n as f64 / 1_000_000.0);
+    }
+    format!("{:.1}B", n as f64 / 1_000_000_000.0)
+}
+
+fn fmt_delta_summary(comp: &usage::ComparisonSummary) -> String {
+    match comp.delta_pct {
+        Some(pct) => {
+            let sign = if pct > 0.0 { "+" } else { "" };
+            format!("{sign}{pct:.1}% {}", comp.label)
+        }
+        None => "no prior baseline".into(),
+    }
+}
+
+fn unicode_bar(part: u64, max_val: u64, width: usize) -> String {
+    if max_val == 0 || part == 0 {
+        return "·".repeat(width.min(1)).to_string() + &" ".repeat(width.saturating_sub(1));
+    }
+    let ratio = (part as f64 / max_val as f64).clamp(0.0, 1.0);
+    let filled = (ratio * width as f64).round().max(1.0) as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn overview_budgets_json(
+    cfg: Option<&Config>,
+    cache: Option<&usage::UsageCache>,
+    pricing: &PricingTable,
+    now: i64,
+) -> Option<Value> {
+    let cfg = cfg?;
+    if cfg.daily_token_budget.is_none() && cfg.daily_cost_budget_usd.is_none() {
+        return None;
+    }
+    let today_report = cache.map(|c| {
+        usage::build_report(
+            Some(c),
+            pricing,
+            ReportPeriod::Today,
+            GroupBy::Day,
+            None,
+            now,
+        )
+    });
+    let today_tokens = today_report
+        .as_ref()
+        .map(|r| r.totals.counts.total())
+        .unwrap_or(0);
+    let today_cost = today_report
+        .as_ref()
+        .and_then(|r| r.totals.estimated_cost_usd);
+    Some(json!({
+        "daily_token_budget": cfg.daily_token_budget,
+        "daily_cost_budget_usd": cfg.daily_cost_budget_usd,
+        "today_tokens": today_tokens,
+        "today_cost_usd": today_cost,
+    }))
+}
+
+fn render_overview_table(overview: &usage::UsageOverview, budgets: Option<&Value>) {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    let tty = std::io::stdout().is_terminal() && !no_color && !dumb;
+    let paint = |code: &str, s: &str| {
+        if tty {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+
+    if !overview.cache_present {
+        println!(
+            "No cached usage data yet (run `espial report --overview` without --cached to scan local logs)."
+        );
+        return;
+    }
+
+    let filter_note = overview
+        .provider_filter
+        .map(|p| format!(" · {}", p.name()))
+        .unwrap_or_default();
+    let title = format!(
+        "USAGE OVERVIEW ({} to {}{filter_note})",
+        overview.since, overview.until
+    );
+    println!("{}", paint("1", &title));
+
+    let tot = &overview.totals.counts;
+    let total_tok = tot.total();
+    let hit = fmt_hit_cell(tot.cache_hit_ratio());
+    let cost_text = match (
+        overview.totals.estimated_cost_usd,
+        overview.totals.unpriced_tokens,
+    ) {
+        (Some(c), 0) => format!("~{}", fmt_cost_cell(Some(c))),
+        (Some(c), _) => format!("~{} (partial)", fmt_cost_cell(Some(c))),
+        (None, u) if u > 0 => "unpriced".into(),
+        _ => "—".into(),
+    };
+    println!(
+        "  {} tok ({})  ·  {} calls  ·  {} cache hit  ·  {} API est.",
+        paint("1", &fmt_compact_tokens(total_tok)),
+        fmt_delta_summary(&overview.comparison),
+        fmt_u64_commas(tot.requests),
+        hit,
+        cost_text
+    );
+
+    if total_tok == 0 {
+        println!(
+            "\n{}",
+            paint(
+                "2",
+                &format!(
+                    "No token usage recorded for {} to {}.",
+                    overview.since, overview.until
+                )
+            )
+        );
+        return;
+    }
+
+    let sav_note = match overview.cache_savings.estimated_saved_usd {
+        Some(s) if s > 0.0 => format!(" (~{} saved on priced models)", fmt_cost_cell(Some(s))),
+        _ => String::new(),
+    };
+    println!(
+        "  {}  cache read {}  ·  input {}  ·  cache write {}  ·  output {}{sav_note}",
+        paint("2", "Mix:"),
+        fmt_compact_tokens(tot.cache_read),
+        fmt_compact_tokens(tot.input),
+        fmt_compact_tokens(tot.cache_write),
+        fmt_compact_tokens(tot.output),
+    );
+
+    let peak_note = overview
+        .stats
+        .peak_day
+        .as_ref()
+        .map(|pk| {
+            format!(
+                " · peak {} ({})",
+                pk.date,
+                fmt_compact_tokens(pk.total_tokens)
+            )
+        })
+        .unwrap_or_default();
+    println!(
+        "  {} {}/{} active days · avg {}/day · avg {}/call{peak_note}",
+        paint("2", "Pace:"),
+        overview.stats.active_days,
+        overview.stats.period_days,
+        fmt_compact_tokens(overview.stats.avg_tokens_per_active_day),
+        fmt_compact_tokens(overview.stats.avg_tokens_per_request),
+    );
+
+    if let Some(b) = budgets {
+        println!("\n{}", paint("1", "DAILY BUDGETS"));
+        if let Some(lim) = b["daily_token_budget"].as_u64() {
+            let used = b["today_tokens"].as_u64().unwrap_or(0);
+            let pct = (used as f64 / lim as f64) * 100.0;
+            let bar = unicode_bar(used.min(lim), lim, 18);
+            let color = if pct >= 100.0 {
+                "31"
+            } else if pct >= 80.0 {
+                "33"
+            } else {
+                "32"
+            };
+            println!(
+                "  Tokens   {}  {}/{} ({:.0}%)",
+                paint(color, &bar),
+                fmt_compact_tokens(used),
+                fmt_compact_tokens(lim),
+                pct
+            );
+        }
+        if let Some(lim) = b["daily_cost_budget_usd"].as_f64() {
+            let used = b["today_cost_usd"].as_f64().unwrap_or(0.0);
+            let pct = (used / lim) * 100.0;
+            let bar = unicode_bar(
+                (used.min(lim) * 100.0).round() as u64,
+                (lim * 100.0).round() as u64,
+                18,
+            );
+            let color = if pct >= 100.0 {
+                "31"
+            } else if pct >= 80.0 {
+                "33"
+            } else {
+                "32"
+            };
+            println!(
+                "  API est. {}  ~${:.2}/${:.2} ({:.0}%)",
+                paint(color, &bar),
+                used,
+                lim,
+                pct
+            );
+        }
+    }
+
+    let chart_rows: &[usage::OverviewRow] = if overview.period_kind == "today" {
+        &overview.recent_7d
+    } else {
+        &overview.daily
+    };
+    let chart_title = if overview.period_kind == "today" {
+        "RECENT 7 DAYS"
+    } else {
+        "DAILY ACTIVITY"
+    };
+    let max_day = chart_rows
+        .iter()
+        .map(|r| r.counts.total())
+        .max()
+        .unwrap_or(0);
+    let peak_date = overview.stats.peak_day.as_ref().map(|p| p.date.as_str());
+    println!("\n{}", paint("1", chart_title));
+    for r in chart_rows {
+        let rt = r.counts.total();
+        let bar = unicode_bar(rt, max_day, 20);
+        let tag = if r.key == overview.until {
+            " today"
+        } else if peak_date == Some(r.key.as_str()) && rt > 0 {
+            " peak"
+        } else {
+            ""
+        };
+        let color = if r.key == overview.until {
+            "36"
+        } else if peak_date == Some(r.key.as_str()) && rt > 0 {
+            "33"
+        } else {
+            "32"
+        };
+        println!(
+            "  {}  {}  {}  {}  {}{}",
+            r.key,
+            paint(color, &bar),
+            pad_left(&fmt_compact_tokens(rt), 7),
+            pad_left(&fmt_hit_cell(r.counts.cache_hit_ratio()), 6),
+            pad_left(&fmt_cost_cell(r.estimated_cost_usd), 8),
+            paint("2", tag)
+        );
+    }
+
+    if !overview.providers.is_empty() {
+        println!("\n{}", paint("1", "BY PROVIDER"));
+        let max_p = overview
+            .providers
+            .iter()
+            .map(|r| r.counts.total())
+            .max()
+            .unwrap_or(0);
+        for r in &overview.providers {
+            let cost = if r.estimated_cost_usd.is_some() {
+                fmt_cost_cell(r.estimated_cost_usd)
+            } else {
+                "unpriced".into()
+            };
+            println!(
+                "  {}  {}  {}  {}  {}  {}",
+                pad_right(&r.key, 12),
+                paint("34", &unicode_bar(r.counts.total(), max_p, 16)),
+                pad_left(&format!("{:.1}%", r.share_pct), 5),
+                pad_left(&fmt_compact_tokens(r.counts.total()), 7),
+                pad_left(&fmt_hit_cell(r.counts.cache_hit_ratio()), 6),
+                pad_left(&cost, 8),
+            );
+        }
+    }
+
+    if !overview.models.is_empty() {
+        println!("\n{}", paint("1", "TOP MODELS"));
+        let shown = &overview.models[..overview.models.len().min(8)];
+        let mw = shown
+            .iter()
+            .map(|r| r.key.chars().count())
+            .max()
+            .unwrap_or(10)
+            .clamp(10, 28);
+        let max_m = shown.iter().map(|r| r.counts.total()).max().unwrap_or(0);
+        for r in shown {
+            let name = if r.key.chars().count() > mw {
+                format!(
+                    "{}…",
+                    r.key.chars().take(mw.saturating_sub(1)).collect::<String>()
+                )
+            } else {
+                r.key.clone()
+            };
+            let cost = if r.estimated_cost_usd.is_some() {
+                fmt_cost_cell(r.estimated_cost_usd)
+            } else {
+                "unpriced".into()
+            };
+            println!(
+                "  {}  {}  {}  {}  {}  {}",
+                pad_right(&name, mw),
+                paint("35", &unicode_bar(r.counts.total(), max_m, 14)),
+                pad_left(&format!("{:.1}%", r.share_pct), 5),
+                pad_left(&fmt_compact_tokens(r.counts.total()), 7),
+                pad_left(&fmt_hit_cell(r.counts.cache_hit_ratio()), 6),
+                pad_left(&cost, 8),
+            );
+        }
+        if overview.models.len() > shown.len() {
+            println!(
+                "  {}",
+                paint(
+                    "2",
+                    &format!(
+                        "+{} more models (use --format json for full list)",
+                        overview.models.len() - shown.len()
+                    )
+                )
+            );
+        }
+    }
+
+    println!("\n{}", paint("2", pricing::COST_DISCLAIMER));
+    if !overview.unpriced_models.is_empty() {
+        let preview = overview
+            .unpriced_models
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if overview.unpriced_models.len() > 5 {
+            format!(" (+{} more)", overview.unpriced_models.len() - 5)
+        } else {
+            String::new()
+        };
+        println!(
+            "{}",
+            paint(
+                "2",
+                &format!(
+                    "Unpriced models ({} tok): {preview}{more}. Add optional overrides in ~/.config/espial/pricing.json.",
+                    fmt_u64_commas(overview.totals.unpriced_tokens)
+                )
+            )
+        );
+    }
+}
+
+fn render_overview_md(overview: &usage::UsageOverview) {
+    let filter = overview
+        .provider_filter
+        .map(|p| format!(" ({})", p.name()))
+        .unwrap_or_default();
+    println!(
+        "## Usage Overview: {} to {}{filter}\n",
+        overview.since, overview.until
+    );
+    if !overview.cache_present {
+        println!("No cached usage data yet.");
+        return;
+    }
+    let tot = &overview.totals.counts;
+    let cost_s = overview
+        .totals
+        .estimated_cost_usd
+        .map(|v| format!("~${v:.2}"))
+        .unwrap_or_else(|| "unpriced".into());
+    println!(
+        "- **Total tokens:** {} ({})",
+        fmt_u64_commas(tot.total()),
+        fmt_delta_summary(&overview.comparison)
+    );
+    println!("- **API calls:** {}", fmt_u64_commas(tot.requests));
+    println!(
+        "- **Cache hit:** {} ({} read, {} write)",
+        fmt_hit_cell(tot.cache_hit_ratio()),
+        fmt_u64_commas(tot.cache_read),
+        fmt_u64_commas(tot.cache_write)
+    );
+    if let Some(saved) = overview
+        .cache_savings
+        .estimated_saved_usd
+        .filter(|&v| v > 0.0)
+    {
+        println!("- **Est. cache savings (priced models):** ~${saved:.2}");
+    }
+    println!("- **Est. API cost:** {cost_s}");
+    println!(
+        "- **Active days:** {}/{} · **Avg/day:** {} · **Avg/call:** {}\n",
+        overview.stats.active_days,
+        overview.stats.period_days,
+        fmt_compact_tokens(overview.stats.avg_tokens_per_active_day),
+        fmt_compact_tokens(overview.stats.avg_tokens_per_request)
+    );
+
+    println!("### By Provider\n");
+    println!("| Provider | Share | Tokens | Cache Hit | Est. API Cost |");
+    println!("| :--- | ---: | ---: | ---: | ---: |");
+    for r in &overview.providers {
+        println!(
+            "| {} | {:.1}% | {} | {} | {} |",
+            r.key,
+            r.share_pct,
+            fmt_u64_commas(r.counts.total()),
+            fmt_hit_cell(r.counts.cache_hit_ratio()),
+            r.estimated_cost_usd
+                .map(|_| fmt_cost_cell(r.estimated_cost_usd))
+                .unwrap_or_else(|| "unpriced".into()),
+        );
+    }
+
+    println!("\n### Top Models\n");
+    println!("| Model | Share | Tokens | Cache Hit | Est. API Cost |");
+    println!("| :--- | ---: | ---: | ---: | ---: |");
+    for r in overview.models.iter().take(10) {
+        println!(
+            "| {} | {:.1}% | {} | {} | {} |",
+            r.key.replace('|', "\\|"),
+            r.share_pct,
+            fmt_u64_commas(r.counts.total()),
+            fmt_hit_cell(r.counts.cache_hit_ratio()),
+            r.estimated_cost_usd
+                .map(|_| fmt_cost_cell(r.estimated_cost_usd))
+                .unwrap_or_else(|| "unpriced".into()),
+        );
+    }
+
+    println!("\n*{}*", pricing::COST_DISCLAIMER);
+    if !overview.unpriced_models.is_empty() {
+        println!(
+            "*Unpriced models (excluded from USD total): {}.*",
+            overview.unpriced_models.join(", ")
+        );
+    }
+}
+
 fn cmd_report(rest: &[String]) -> Result<(), String> {
     let Some(a) = parse_subcommand(
         rest,
         &["--since", "--by", "--format", "--provider"],
-        &["--today", "--week", "--month", "--cached"],
+        &["--today", "--week", "--month", "--cached", "--overview"],
     )?
     else {
         return Ok(());
     };
     reject_extra_pos(&a)?;
+
+    let is_overview = a.has(&["--overview"]);
+    if is_overview && a.value("--by").is_some() {
+        return Err("cannot combine --overview and --by".into());
+    }
 
     let mut period_flags = 0usize;
     let mut period = ReportPeriod::Week;
@@ -1021,6 +1473,9 @@ fn cmd_report(rest: &[String]) -> Result<(), String> {
         },
         None => "table",
     };
+    if is_overview && format == "csv" {
+        return Err("--overview supports table, json, or md format".into());
+    }
     let provider_filter =
         match a.value("--provider") {
             Some(v) => Some(UsageProvider::parse(v).ok_or_else(|| {
@@ -1036,6 +1491,28 @@ fn cmd_report(rest: &[String]) -> Result<(), String> {
     } else {
         Some(usage::refresh_default(now)?)
     };
+
+    if is_overview {
+        let overview =
+            usage::build_overview(cache.as_ref(), &pricing, period, provider_filter, now);
+        let cfg_opt = Config::load_readonly().ok();
+        let budgets = overview_budgets_json(cfg_opt.as_ref(), cache.as_ref(), &pricing, now);
+        match format {
+            "json" => {
+                let mut v = usage::overview_to_json(&overview, None, |s| s.to_string());
+                if overview.cache_present {
+                    if let (Some(obj), Some(b)) = (v.as_object_mut(), budgets) {
+                        obj.insert("budgets".into(), b);
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            }
+            "md" => render_overview_md(&overview),
+            _ => render_overview_table(&overview, budgets.as_ref()),
+        }
+        return Ok(());
+    }
+
     let report = usage::build_report(
         cache.as_ref(),
         &pricing,
@@ -1137,6 +1614,8 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
                 let out = serde_json::json!({
                     "interval_secs": cfg.interval_secs,
                     "antigravity_pools": cfg.antigravity_pools,
+                    "daily_token_budget": cfg.daily_token_budget,
+                    "daily_cost_budget_usd": cfg.daily_cost_budget_usd,
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             } else {
@@ -1145,8 +1624,18 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
                 } else {
                     cfg.antigravity_pools.join(", ")
                 };
+                let tok_b = cfg
+                    .daily_token_budget
+                    .map(fmt_compact_tokens)
+                    .unwrap_or_else(|| "off".into());
+                let cost_b = cfg
+                    .daily_cost_budget_usd
+                    .map(|v| format!("${v:.2}"))
+                    .unwrap_or_else(|| "off".into());
                 println!("interval_secs: {}", cfg.interval_secs);
                 println!("antigravity_pools: {pools}");
+                println!("daily_token_budget: {tok_b}");
+                println!("daily_cost_budget_usd: {cost_b}");
             }
             Ok(())
         }
@@ -1182,8 +1671,36 @@ fn cmd_config(rest: &[String]) -> Result<(), String> {
             println!("antigravity_pools = {saved:?}");
             Ok(())
         }
+        [k, v] if k == "set-token-budget" => {
+            let parsed = config::parse_token_budget(v)?;
+            let saved = Config::with_lock(|| {
+                let mut cfg = Config::load_readonly()?;
+                cfg.daily_token_budget = parsed;
+                cfg.save()?;
+                Ok(cfg.daily_token_budget)
+            })?;
+            match saved {
+                Some(n) => println!("daily_token_budget = {} ({n})", fmt_compact_tokens(n)),
+                None => println!("daily_token_budget = off"),
+            }
+            Ok(())
+        }
+        [k, v] if k == "set-cost-budget" => {
+            let parsed = config::parse_cost_budget_usd(v)?;
+            let saved = Config::with_lock(|| {
+                let mut cfg = Config::load_readonly()?;
+                cfg.daily_cost_budget_usd = parsed;
+                cfg.save()?;
+                Ok(cfg.daily_cost_budget_usd)
+            })?;
+            match saved {
+                Some(usd) => println!("daily_cost_budget_usd = ${usd:.2}"),
+                None => println!("daily_cost_budget_usd = off"),
+            }
+            Ok(())
+        }
         _ => Err(
-            "usage: espial config [--json | set-interval <secs> | set-pools <all|gemini|both>]"
+            "usage: espial config [--json | set-interval <secs> | set-pools <all|gemini|both> | set-token-budget <N|off> | set-cost-budget <USD|off>]"
                 .into(),
         ),
     }

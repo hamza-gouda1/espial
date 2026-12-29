@@ -576,6 +576,8 @@ pub fn json_value(cfg: &Config, st: &State, include_hidden: bool) -> Value {
         "config": {
             "interval_secs": cfg.interval_secs,
             "antigravity_pools": cfg.antigravity_pools,
+            "daily_token_budget": cfg.daily_token_budget,
+            "daily_cost_budget_usd": cfg.daily_cost_budget_usd,
         },
         "usage_today": usage_today,
         "accounts": accounts,

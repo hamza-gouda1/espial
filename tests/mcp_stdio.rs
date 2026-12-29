@@ -793,7 +793,7 @@ fn mcp_get_usage_report_cache_only_and_bounds() {
     let (res1, raw1) = call_mcp(&[
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today","group_by":"model","provider":"claude","limit":1}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":today,"group_by":"provider"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":today,"group_by":"provider","include_overview":true}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"period":"today","extra":true}}}),
     ]);
     assert!(!raw1.contains("TOP_SECRET_PROMPT_88"));
@@ -807,10 +807,19 @@ fn mcp_get_usage_report_cache_only_and_bounds() {
     assert_eq!(by_model["rows"].as_array().unwrap().len(), 1);
     assert_eq!(by_model["rows"][0]["key"], "claude-sonnet-5-6");
     assert_eq!(by_model["cost_basis"], "api_equivalent_estimate");
+    assert!(by_model["comparison"].is_object());
+    assert!(by_model["cache_savings"].is_object());
+    assert!(by_model["stats"].is_object());
+    assert!(by_model["unpriced_models"].is_array());
+    assert!(by_model.get("overview").is_none());
 
     let by_prov = &res1[2]["result"]["structuredContent"];
     assert_eq!(by_prov["rows"][0]["key"], "claude");
     assert_eq!(by_prov["totals"]["total_tokens"], 10_650);
+    assert!(by_prov["overview"]["daily"].is_array());
+    assert!(by_prov["overview"]["recent_7d"].as_array().unwrap().len() == 7);
+    assert_eq!(by_prov["overview"]["providers"][0]["key"], "claude");
+    assert!(by_prov["overview"]["models"].as_array().unwrap().len() == 2);
 
     assert_eq!(res1[3]["error"]["code"], -32602);
     let audit_path = env.data_home.join("espial/mcp-audit.jsonl");

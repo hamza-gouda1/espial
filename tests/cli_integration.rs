@@ -599,4 +599,103 @@ fn report_cli_formats_periods_pricing_overrides_and_privacy() {
     assert_eq!(ut["date"], today);
     assert_eq!(ut["cost_basis"], "api_equivalent_estimate");
     assert_eq!(ut["total_tokens"], 1_050_000 + 110_000 + 38_000);
+    assert_eq!(ut["week_total_tokens"], 1_050_000 + 110_000 + 38_000);
+
+    // Budget config commands persist cleanly and appear in `config --json` and `--cached --json`.
+    assert!(run_espial(&env, &["config", "set-token-budget", "200M"])
+        .status
+        .success());
+    assert!(run_espial(&env, &["config", "set-cost-budget", "15.50"])
+        .status
+        .success());
+    assert!(!run_espial(&env, &["config", "set-token-budget", "-5"])
+        .status
+        .success());
+    assert!(!run_espial(&env, &["config", "set-cost-budget", "NaN"])
+        .status
+        .success());
+
+    let cfg_json = run_espial(&env, &["config", "--json"]);
+    assert!(cfg_json.status.success());
+    let cv: Value = serde_json::from_slice(&cfg_json.stdout).unwrap();
+    assert_eq!(cv["daily_token_budget"], 200_000_000);
+    assert_eq!(cv["daily_cost_budget_usd"], 15.5);
+
+    let sv_budget: Value =
+        serde_json::from_slice(&run_espial(&env, &["--cached", "--json"]).stdout).unwrap();
+    assert_eq!(sv_budget["config"]["daily_token_budget"], 200_000_000);
+    assert_eq!(sv_budget["config"]["daily_cost_budget_usd"], 15.5);
+
+    // `espial report --overview` rejects `--by` and `--format csv`.
+    assert!(
+        !run_espial(&env, &["report", "--overview", "--by", "model"])
+            .status
+            .success()
+    );
+    assert!(
+        !run_espial(&env, &["report", "--overview", "--format", "csv"])
+            .status
+            .success()
+    );
+
+    // `espial report --overview --cached` supports json, table, and md.
+    let ov_j_out = run_espial(
+        &env,
+        &[
+            "report",
+            "--overview",
+            "--cached",
+            "--week",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ov_j_out.status.success());
+    let ov_j: Value = serde_json::from_slice(&ov_j_out.stdout).unwrap();
+    assert_eq!(ov_j["cache_present"], true);
+    assert_eq!(ov_j["period"], "week");
+    assert_eq!(ov_j["budgets"]["daily_token_budget"], 200_000_000);
+    assert_eq!(ov_j["daily"].as_array().unwrap().len(), 7);
+    assert!(ov_j["comparison"]["kind"].as_str().is_some());
+    assert!(ov_j["cache_savings"]["estimated_saved_usd"]
+        .as_f64()
+        .is_some());
+
+    let ov_t_out = run_espial(&env, &["report", "--overview", "--cached", "--today"]);
+    assert!(ov_t_out.status.success());
+    let ov_t = String::from_utf8(ov_t_out.stdout).unwrap();
+    assert!(ov_t.contains("USAGE OVERVIEW"));
+    assert!(ov_t.contains("DAILY BUDGETS"));
+    assert!(ov_t.contains("BY PROVIDER"));
+    assert!(ov_t.contains("TOP MODELS"));
+
+    let ov_md_out = run_espial(
+        &env,
+        &[
+            "report",
+            "--overview",
+            "--cached",
+            "--week",
+            "--provider",
+            "claude",
+            "--format",
+            "md",
+        ],
+    );
+    assert!(ov_md_out.status.success());
+    let ov_md = String::from_utf8(ov_md_out.stdout).unwrap();
+    assert!(ov_md.contains("## Usage Overview:"));
+    assert!(ov_md.contains("### By Provider"));
+    assert!(ov_md.contains("### Top Models"));
+
+    assert!(run_espial(&env, &["config", "set-token-budget", "off"])
+        .status
+        .success());
+    assert!(run_espial(&env, &["config", "set-cost-budget", "off"])
+        .status
+        .success());
+    let cv_off: Value =
+        serde_json::from_slice(&run_espial(&env, &["config", "--json"]).stdout).unwrap();
+    assert_eq!(cv_off["daily_token_budget"], Value::Null);
+    assert_eq!(cv_off["daily_cost_budget_usd"], Value::Null);
 }

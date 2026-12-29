@@ -1612,16 +1612,10 @@ pub fn build_overview(
 
     let period_days = ((today_start - since_ts) / 86_400 + 1).max(1) as usize;
     let active_days = daily.iter().filter(|r| r.counts.total() > 0).count();
-    let avg_tokens_per_active_day = if active_days > 0 {
-        period_total / active_days as u64
-    } else {
-        0
-    };
-    let avg_tokens_per_request = if totals.counts.requests > 0 {
-        period_total / totals.counts.requests
-    } else {
-        0
-    };
+    let avg_tokens_per_active_day = period_total.checked_div(active_days as u64).unwrap_or(0);
+    let avg_tokens_per_request = period_total
+        .checked_div(totals.counts.requests)
+        .unwrap_or(0);
     let peak_day = daily
         .iter()
         .filter(|r| r.counts.total() > 0)
