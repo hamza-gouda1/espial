@@ -18,6 +18,7 @@ cp -r "$here/../../gnome-extension/espial@hamza-gouda" "$here/espial-test@local"
 glib-compile-schemas --strict "$data/gnome-shell/extensions/espial@hamza-gouda/schemas"
 # Optional: your shell theme (ESPIAL_TEST_THEME=Bordeaux), through the user-theme extension.
 theme="${ESPIAL_TEST_THEME:-}"
+scheme="${ESPIAL_TEST_SCHEME:-prefer-dark}"
 ut="user-theme@gnome-shell-extensions.gcampax.github.com"
 if [ -n "$theme" ] && [ -d "$HOME/.local/share/gnome-shell/extensions/$ut" ]; then
     cp -r "$HOME/.local/share/gnome-shell/extensions/$ut" "$data/gnome-shell/extensions/"
@@ -37,13 +38,13 @@ path="$PATH"
 inner='
 timeout -k 3 10 gsettings set org.gnome.shell enabled-extensions "$ESPIAL_TEST_EXTS"
 [ -n "$ESPIAL_TEST_THEME" ] && timeout -k 3 10 gsettings set org.gnome.shell.extensions.user-theme name "$ESPIAL_TEST_THEME"
-[ -n "$ESPIAL_TEST_THEME" ] && timeout -k 3 10 gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+timeout -k 3 10 gsettings set org.gnome.desktop.interface color-scheme "$ESPIAL_TEST_SCHEME"
 timeout -k 3 10 gsettings set org.gnome.shell disable-user-extensions false
 timeout -k 3 10 gsettings set org.gnome.shell welcome-dialog-last-shown-version "999"
-timeout -k 5 30 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no-x11 > "$ESPIAL_TEST_OUT/shell.log" 2>&1
+timeout -k 5 35 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no-x11 > "$ESPIAL_TEST_OUT/shell.log" 2>&1
 '
-timeout -k 5 75 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
-    ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" bash -c "$inner" > "$out/outer.log" 2>&1
+timeout -k 5 90 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
+    ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_USAGE="${ESPIAL_TEST_USAGE:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" ESPIAL_TEST_SCHEME="$scheme" bash -c "$inner" > "$out/outer.log" 2>&1
 grep -E "ESPIAL-TEST|JS ERROR|JS WARNING" "$out/shell.log" | cut -c1-600
 if grep -qE "JS ERROR|JS WARNING|ESPIAL-TEST ERROR" "$out/shell.log"; then
     exit 1

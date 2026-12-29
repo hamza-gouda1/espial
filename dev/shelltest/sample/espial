@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-# Fake `espial` for dev/shelltest/run.sh: supports --json, --cached, --all, --live, hide, show, config.
+# Fake `espial` for dev/shelltest/run.sh: supports --json, --cached, --all, --live,
+# hide, show, config, and report --overview --format json.
+import datetime
 import json
 import sys
 import time
 
 N = int(time.time())
+TODAY_DT = datetime.datetime.fromtimestamp(N, tz=datetime.timezone.utc).date()
+TODAY = TODAY_DT.isoformat()
 args = sys.argv[1:]
 
 if args[:1] in (["hide"], ["show"]):
@@ -12,7 +16,271 @@ if args[:1] in (["hide"], ["show"]):
     sys.exit(0)
 
 if args[:1] == ["config"]:
-    print(json.dumps({"interval_secs": 300, "antigravity_pools": ["Gemini"]}))
+    if len(args) >= 3 and args[1] in ("set-token-budget", "set-cost-budget"):
+        print(f"{args[1]} = {args[2]}")
+        sys.exit(0)
+    print(json.dumps({
+        "interval_secs": 300,
+        "antigravity_pools": ["Gemini"],
+        "daily_token_budget": 200_000_000,
+        "daily_cost_budget_usd": None,
+    }))
+    sys.exit(0)
+
+def make_day(days_ago, provider_scale):
+    dt = (TODAY_DT - datetime.timedelta(days=days_ago)).isoformat()
+    # Deterministic organic wave across 30 days with a realistic weekend dip and peak
+    wave = [1.0, 0.82, 1.35, 0.64, 0.91, 1.18, 0.42,
+            0.78, 1.12, 0.95, 1.48, 0.66, 0.35, 0.54,
+            0.88, 1.04, 0.72, 1.21, 0.96, 0.49, 0.61,
+            1.15, 0.84, 1.08, 0.77, 1.29, 0.52, 0.86, 0.93, 0.69]
+    f = wave[days_ago % len(wave)]
+    if days_ago == 0:
+        ag_in, ag_out, ag_cr, ag_cw, ag_req = 4_900_000, 1_100_000, 88_200_000, 0, 148
+        cl_in, cl_out, cl_cr, cl_cw, cl_req = 1_150_000, 290_000, 24_800_000, 1_650_000, 62
+        cx_in, cx_out, cx_cr, cx_cw, cx_req = 980_000, 190_000, 9_540_000, 0, 34
+    else:
+        ag_in = int(6_800_000 * f)
+        ag_out = int(1_400_000 * f)
+        ag_cr = int(124_000_000 * f)
+        ag_cw = 0
+        ag_req = max(1, int(210 * f))
+        cl_in = int(1_700_000 * f)
+        cl_out = int(420_000 * f)
+        cl_cr = int(38_000_000 * f)
+        cl_cw = int(2_400_000 * f)
+        cl_req = max(1, int(88 * f))
+        cx_in = int(1_300_000 * f)
+        cx_out = int(260_000 * f)
+        cx_cr = int(15_200_000 * f)
+        cx_cw = 0
+        cx_req = max(1, int(46 * f))
+
+    return dt, {
+        "antigravity": (ag_in, ag_out, ag_cr, ag_cw, ag_req, None, None),
+        "claude": (
+            cl_in, cl_out, cl_cr, cl_cw, cl_req,
+            round(cl_in / 1e6 * 4 + cl_out / 1e6 * 20 + cl_cr / 1e6 * 0.2 + cl_cw / 1e6 * 5, 4),
+            round(max(0.0, cl_cr / 1e6 * 3.8 - cl_cw / 1e6 * 1.0), 4),
+        ),
+        "codex": (
+            cx_in, cx_out, cx_cr, cx_cw, cx_req,
+            round(cx_in / 1e6 * 1.25 + cx_out / 1e6 * 10 + cx_cr / 1e6 * 0.125, 4),
+            round(cx_cr / 1e6 * 1.125, 4),
+        ),
+    }
+
+def build_overview(period, prov_filter):
+    num_days = 1 if period == "today" else (7 if period == "week" else 30)
+    since_dt = TODAY_DT - datetime.timedelta(days=num_days - 1)
+    provs_order = ["antigravity", "claude", "codex"]
+    active_provs = [prov_filter] if prov_filter in provs_order else provs_order
+
+    def agg_day(days_ago):
+        dt, data = make_day(days_ago, None)
+        inp = out = cr = cw = req = unp = 0
+        cost = sav = 0.0
+        has_cost = has_sav = False
+        for p in active_provs:
+            i, o, r, w, q, c, s = data[p]
+            inp += i; out += o; cr += r; cw += w; req += q
+            tot = i + o + r + w
+            if c is None:
+                unp += tot
+            else:
+                cost += c; has_cost = True
+            if s is not None:
+                sav += s; has_sav = True
+        tot = inp + out + cr + cw
+        in_sum = inp + cr + cw
+        return {
+            "key": dt,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "total_tokens": tot,
+            "requests": req,
+            "cache_hit_pct": round(cr / in_sum * 100, 1) if in_sum else None,
+            "estimated_cost_usd": round(cost, 4) if has_cost else None,
+            "cache_savings_usd": round(sav, 4) if has_sav else None,
+            "unpriced_tokens": unp,
+            "share_pct": 0.0,
+            "providers": active_provs,
+        }
+
+    recent_7d = [agg_day(d) for d in range(6, -1, -1)]
+    daily = [agg_day(d) for d in range(num_days - 1, -1, -1)]
+
+    tot_in = sum(r["input_tokens"] for r in daily)
+    tot_out = sum(r["output_tokens"] for r in daily)
+    tot_cr = sum(r["cache_read_tokens"] for r in daily)
+    tot_cw = sum(r["cache_write_tokens"] for r in daily)
+    tot_req = sum(r["requests"] for r in daily)
+    tot_unp = sum(r["unpriced_tokens"] for r in daily)
+    tot_all = tot_in + tot_out + tot_cr + tot_cw
+    tot_in_sum = tot_in + tot_cr + tot_cw
+    cost_vals = [r["estimated_cost_usd"] for r in daily if r["estimated_cost_usd"] is not None]
+    sav_vals = [r["cache_savings_usd"] for r in daily if r["cache_savings_usd"] is not None]
+    tot_cost = round(sum(cost_vals), 4) if cost_vals else None
+    tot_sav = round(sum(sav_vals), 4) if sav_vals else None
+
+    for r in daily:
+        r["share_pct"] = round(r["total_tokens"] / tot_all * 100, 1) if tot_all else 0.0
+    r7_sum = sum(r["total_tokens"] for r in recent_7d)
+    for r in recent_7d:
+        r["share_pct"] = round(r["total_tokens"] / r7_sum * 100, 1) if r7_sum else 0.0
+
+    # Per-provider totals
+    prov_rows = []
+    priced_cr = 0
+    for p in active_provs:
+        pin = pout = pcr = pcw = preq = punp = 0
+        pcost = psav = 0.0
+        has_c = has_s = False
+        for d in range(num_days - 1, -1, -1):
+            _, data = make_day(d, None)
+            i, o, r, w, q, c, s = data[p]
+            pin += i; pout += o; pcr += r; pcw += w; preq += q
+            if c is None:
+                punp += i + o + r + w
+            else:
+                pcost += c; has_c = True; priced_cr += r
+            if s is not None:
+                psav += s; has_s = True
+        ptot = pin + pout + pcr + pcw
+        pin_sum = pin + pcr + pcw
+        prov_rows.append({
+            "key": p,
+            "input_tokens": pin,
+            "output_tokens": pout,
+            "cache_read_tokens": pcr,
+            "cache_write_tokens": pcw,
+            "total_tokens": ptot,
+            "requests": preq,
+            "cache_hit_pct": round(pcr / pin_sum * 100, 1) if pin_sum else None,
+            "estimated_cost_usd": round(pcost, 4) if has_c else None,
+            "cache_savings_usd": round(psav, 4) if has_s else None,
+            "unpriced_tokens": punp,
+            "share_pct": round(ptot / tot_all * 100, 1) if tot_all else 0.0,
+            "providers": [p],
+        })
+    prov_rows.sort(key=lambda x: -x["total_tokens"])
+
+    # Realistic model splits (8 models when unfiltered so expander appears)
+    model_specs = [
+        ("antigravity", "gemini-4-neon-xhigh", 0.56, True),
+        ("antigravity", "gemini-helium-high", 0.30, True),
+        ("antigravity", "gemini-4-hydrogen-high", 0.11, True),
+        ("antigravity", "antigravity-checkpoint", 0.03, True),
+        ("claude", "claude-opus-5-6", 0.68, False),
+        ("claude", "claude-sonnet-5-6", 0.24, False),
+        ("claude", "claude-haiku-5-5", 0.08, False),
+        ("codex", "gpt-5-codex", 1.0, False),
+    ]
+    prov_lookup = {r["key"]: r for r in prov_rows}
+    model_rows = []
+    for p, mname, frac, is_unp in model_specs:
+        if p not in prov_lookup:
+            continue
+        pr = prov_lookup[p]
+        mtot = int(pr["total_tokens"] * frac)
+        m_cost = None if is_unp or pr["estimated_cost_usd"] is None else round(pr["estimated_cost_usd"] * frac, 4)
+        model_rows.append({
+            "key": mname,
+            "input_tokens": int(pr["input_tokens"] * frac),
+            "output_tokens": int(pr["output_tokens"] * frac),
+            "cache_read_tokens": int(pr["cache_read_tokens"] * frac),
+            "cache_write_tokens": int(pr["cache_write_tokens"] * frac),
+            "total_tokens": mtot,
+            "requests": max(1, int(pr["requests"] * frac)),
+            "cache_hit_pct": pr["cache_hit_pct"],
+            "estimated_cost_usd": m_cost,
+            "cache_savings_usd": None if is_unp or pr["cache_savings_usd"] is None else round(pr["cache_savings_usd"] * frac, 4),
+            "unpriced_tokens": mtot if is_unp else 0,
+            "share_pct": round(mtot / tot_all * 100, 1) if tot_all else 0.0,
+            "providers": [p],
+        })
+    model_rows.sort(key=lambda x: -x["total_tokens"])
+    unpriced_models = [m["key"] for m in model_rows if m["unpriced_tokens"] > 0]
+
+    peak = max(daily, key=lambda r: r["total_tokens"])
+    comp_map = {
+        "today": ("vs_7d_daily_avg", "vs 7d daily avg", 14.2),
+        "week": ("vs_prior_7d", "vs prior 7d", -6.4),
+        "month": ("vs_prior_30d", "vs prior 30d", 18.7),
+    }
+    ckind, clabel, cpct = comp_map[period]
+    baseline = int(tot_all / (1.0 + cpct / 100.0)) if tot_all else 0
+
+    return {
+        "generated_at": N,
+        "cache_present": True,
+        "cache_updated_at": N - 40,
+        "period": period,
+        "since": since_dt.isoformat(),
+        "until": TODAY,
+        "provider_filter": prov_filter,
+        "available_providers": provs_order,
+        "cost_basis": "api_equivalent_estimate",
+        "cost_disclaimer": "API-equivalent estimate based on public list prices (not billed cost).",
+        "files_by_provider": {"antigravity": 18, "claude": 24, "codex": 7},
+        "totals": {
+            "key": "total",
+            "input_tokens": tot_in,
+            "output_tokens": tot_out,
+            "cache_read_tokens": tot_cr,
+            "cache_write_tokens": tot_cw,
+            "total_tokens": tot_all,
+            "requests": tot_req,
+            "cache_hit_pct": round(tot_cr / tot_in_sum * 100, 1) if tot_in_sum else None,
+            "estimated_cost_usd": tot_cost,
+            "cache_savings_usd": tot_sav,
+            "unpriced_tokens": tot_unp,
+            "share_pct": 100.0,
+            "providers": active_provs,
+        },
+        "comparison": {
+            "kind": ckind,
+            "label": clabel,
+            "baseline_tokens": baseline,
+            "baseline_cost_usd": None,
+            "delta_tokens": tot_all - baseline,
+            "delta_pct": cpct,
+        },
+        "cache_savings": {
+            "cache_read_tokens": tot_cr,
+            "cache_write_tokens": tot_cw,
+            "cache_hit_pct": round(tot_cr / tot_in_sum * 100, 1) if tot_in_sum else None,
+            "estimated_saved_usd": tot_sav,
+            "priced_cache_read_tokens": priced_cr,
+        },
+        "stats": {
+            "period_days": num_days,
+            "active_days": sum(1 for r in daily if r["total_tokens"] > 0),
+            "avg_tokens_per_active_day": int(tot_all / max(1, num_days)),
+            "avg_tokens_per_request": int(tot_all / max(1, tot_req)),
+            "peak_day": {
+                "date": peak["key"],
+                "total_tokens": peak["total_tokens"],
+                "estimated_cost_usd": peak["estimated_cost_usd"],
+            },
+        },
+        "daily": daily,
+        "recent_7d": recent_7d,
+        "providers": prov_rows,
+        "models": model_rows,
+        "unpriced_models": unpriced_models,
+    }
+
+if args[:1] == ["report"]:
+    period = "today" if "--today" in args else ("month" if "--month" in args else "week")
+    prov_filter = None
+    if "--provider" in args:
+        idx = args.index("--provider")
+        if idx + 1 < len(args):
+            prov_filter = args[idx + 1]
+    print(json.dumps(build_overview(period, prov_filter)))
     sys.exit(0)
 
 include_hidden = "--all" in args or "-a" in args
@@ -54,11 +322,13 @@ accounts = [
     acc("codex-b", "codex", "Codex B", [w("5h", 4, 2220, 300), w("week", 40, 200000, 10080)],
         perks=[{"kind": "reset", "label": "Free limit reset", "count": 1, "expires_at": N + 6 * 3600, "usable": True,
                 "note": "Resets your 5-hour and weekly Codex limits"}]),
-    acc("antigravity-1", "antigravity", "Antigravity Work", [w("5h", 51, 15600, 300), w("week", 41, 590000, 10080)],
+    acc("antigravity-1", "antigravity", "Antigravity Work", [w("5h", 28, 11100, 300), w("week", 41, 590000, 10080)],
         plan="pro", shared=True, in_app=True),
-    acc("antigravity-2", "antigravity", "Antigravity Personal", [w("5h", 100, None, 300, detail="refilled since it was last seen"),
-        w("week", 72, 300000, 10080)], plan="pro", shared=True, offline="not the account open in Antigravity",
-        updated_at=N - 3 * 3600),
+    acc("antigravity-2", "antigravity", "Antigravity Personal", [
+        w("5h", 100, None, 300, detail="estimated refilled since last check"),
+        w("week", 100, None, 10080, detail="estimated refilled since last check"),
+    ], plan="pro", shared=True, offline="not the account open in Antigravity",
+        updated_at=N - (4 * 86400 + 15 * 3600)),
     acc("claude-main", "claude", "Claude Main", [w("5h", 100, None, 300), w("week", 0, 20400, 10080),
         w("week opus", 64, 250000, None)], plan="pro", blocked="limit reached",
         perks=[{"kind": "credits", "label": "Extra usage on", "count": None, "expires_at": None, "usable": True,
@@ -69,14 +339,24 @@ accounts = [
 
 hidden_count = sum(1 for a in accounts if a["hidden"])
 visible = accounts if include_hidden else [a for a in accounts if not a["hidden"]]
+today_ov = build_overview("today", None)
+week_ov = build_overview("week", None)
 print(json.dumps({
     "generated_at": N,
     "hidden_count": hidden_count,
-    "config": {"interval_secs": 300, "antigravity_pools": ["Gemini"]},
+    "config": {
+        "interval_secs": 300,
+        "antigravity_pools": ["Gemini"],
+        "daily_token_budget": 200_000_000,
+        "daily_cost_budget_usd": None,
+    },
     "usage_today": {
-        "total_tokens": 4_200_000,
-        "estimated_cost_usd": 4.82,
-        "cache_hit_pct": 94.2,
+        "date": TODAY,
+        "total_tokens": today_ov["totals"]["total_tokens"],
+        "week_total_tokens": week_ov["totals"]["total_tokens"],
+        "estimated_cost_usd": today_ov["totals"]["estimated_cost_usd"],
+        "cache_hit_pct": today_ov["totals"]["cache_hit_pct"],
+        "unpriced_tokens": today_ov["totals"]["unpriced_tokens"],
         "cost_basis": "api_equivalent_estimate",
     },
     "accounts": visible,
