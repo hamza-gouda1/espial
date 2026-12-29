@@ -54,6 +54,18 @@ impl ModelPrice {
             + (counts.cache_read as f64 / MTOK) * self.cache_read_per_mtok
             + (counts.cache_write as f64 / MTOK) * self.cache_write_per_mtok
     }
+
+    pub fn estimate_cache_savings_usd(&self, counts: &TokenCounts) -> f64 {
+        if counts.cache_read == 0 {
+            return 0.0;
+        }
+        const MTOK: f64 = 1_000_000.0;
+        let read_savings = (self.input_per_mtok - self.cache_read_per_mtok).max(0.0);
+        let write_surcharge = (self.cache_write_per_mtok - self.input_per_mtok).max(0.0);
+        ((counts.cache_read as f64 / MTOK) * read_savings
+            - (counts.cache_write as f64 / MTOK) * write_surcharge)
+            .max(0.0)
+    }
 }
 
 /// Built-in public API list prices (USD per 1M tokens).
@@ -210,6 +222,11 @@ impl PricingTable {
 
     pub fn estimate_cost(&self, model: &str, counts: &TokenCounts) -> Option<f64> {
         self.lookup(model).map(|p| p.estimate_usd(counts))
+    }
+
+    pub fn estimate_cache_savings(&self, model: &str, counts: &TokenCounts) -> Option<f64> {
+        self.lookup(model)
+            .map(|p| p.estimate_cache_savings_usd(counts))
     }
 }
 
@@ -374,5 +391,87 @@ mod tests {
         fs::write(&p_bad, "{not json").unwrap();
         assert!(PricingTable::load_from(&p_bad).is_err());
         let _ = fs::remove_file(&p_bad);
+    }
+
+    #[test]
+    fn cache_savings_math_handles_surcharge_zero_and_overrides() {
+        let table = PricingTable::default();
+        // Anthropic claude-sonnet-5-6: input=2.0, cache_read=0.10, cache_write=2.50
+        // read_savings = 1.90/M, write_surcharge = 0.50/M
+        // 2M read * 1.90 - 1M write * 0.50 = 3.80 - 0.50 = 3.30
+        let anthropic_counts = TokenCounts {
+            input: 500_000,
+            output: 100_000,
+            cache_read: 2_000_000,
+            cache_write: 1_000_000,
+            requests: 2,
+        };
+        let s_claude = table
+            .estimate_cache_savings("claude-sonnet-5-6", &anthropic_counts)
+            .unwrap();
+        assert!((s_claude - 3.30).abs() < 1e-9, "got {s_claude}");
+
+        // Zero cache_read always yields 0.0 even with cache_write surcharge.
+        let no_read = TokenCounts {
+            input: 100_000,
+            output: 10_000,
+            cache_read: 0,
+            cache_write: 500_000,
+            requests: 1,
+        };
+        assert_eq!(
+            table
+                .estimate_cache_savings("claude-sonnet-5-6", &no_read)
+                .unwrap(),
+            0.0
+        );
+
+        // OpenAI/Codex gpt-5-codex: input=1.25, cache_read=0.125, cache_write=0.0
+        // read_savings = 1.125/M, write_surcharge = 0.0
+        let codex_counts = TokenCounts {
+            input: 200_000,
+            output: 50_000,
+            cache_read: 2_000_000,
+            cache_write: 0,
+            requests: 3,
+        };
+        let s_codex = table
+            .estimate_cache_savings("gpt-5-codex", &codex_counts)
+            .unwrap();
+        assert!((s_codex - 2.25).abs() < 1e-9, "got {s_codex}");
+
+        // Unpriced internal Antigravity models return None.
+        assert!(table
+            .estimate_cache_savings("gemini-4-neon-xhigh", &codex_counts)
+            .is_none());
+
+        // Custom override applies to cache savings too.
+        let p_ov = tmp_path("savings-ov");
+        fs::write(
+            &p_ov,
+            r#"{"models":{"gemini-4-neon-xhigh":{"input_per_mtok":4.0,"output_per_mtok":12.0,"cache_read_per_mtok":0.5,"cache_write_per_mtok":0.0}}}"#,
+        )
+        .unwrap();
+        let ov = PricingTable::load_from(&p_ov).unwrap();
+        let s_ov = ov
+            .estimate_cache_savings("gemini-4-neon-xhigh", &codex_counts)
+            .unwrap();
+        assert!((s_ov - 7.0).abs() < 1e-9, "got {s_ov}");
+        let _ = fs::remove_file(&p_ov);
+
+        // Heavy cache_write surcharge cannot push savings negative.
+        let heavy_write = TokenCounts {
+            input: 0,
+            output: 0,
+            cache_read: 10_000,
+            cache_write: 10_000_000,
+            requests: 1,
+        };
+        assert_eq!(
+            table
+                .estimate_cache_savings("claude-sonnet-5-6", &heavy_write)
+                .unwrap(),
+            0.0
+        );
     }
 }

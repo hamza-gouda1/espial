@@ -67,8 +67,101 @@ pub struct Config {
     /// Antigravity accounts removed with `espial remove`: not remembered again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antigravity_forgotten: Vec<String>,
+    /// Optional daily total-token budget (disabled when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_token_budget: Option<u64>,
+    /// Optional daily API-equivalent USD cost budget (disabled when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cost_budget_usd: Option<f64>,
     #[serde(default)]
     pub accounts: Vec<Account>,
+}
+
+const MAX_DAILY_TOKEN_BUDGET: u64 = 1_000_000_000_000;
+const MAX_DAILY_COST_BUDGET_USD: f64 = 100_000.0;
+
+/// Parse a daily token budget such as `"off"`, `"0"`, `"200M"`, `"1.5B"`, or `"500000"`.
+pub fn parse_token_budget(raw: &str) -> Result<Option<u64>, String> {
+    let s = raw.trim().replace([',', '_'], "");
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "off" | "none" | "disable" | "disabled" | "0"
+    ) {
+        return Ok(None);
+    }
+    if s.is_empty() {
+        return Err("token budget cannot be empty (use a number like 200M or 'off')".into());
+    }
+    if s.starts_with('-') {
+        return Err("token budget must be positive or 'off'".into());
+    }
+    let (num_str, mult) = if let Some(rest) = lower.strip_suffix('b') {
+        (rest, 1_000_000_000.0_f64)
+    } else if let Some(rest) = lower.strip_suffix('m') {
+        (rest, 1_000_000.0_f64)
+    } else if let Some(rest) = lower.strip_suffix('k') {
+        (rest, 1_000.0_f64)
+    } else {
+        (lower.as_str(), 1.0_f64)
+    };
+    let val: f64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad token budget '{raw}' (use e.g. 500K, 200M, 1.5B, or off)"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "bad token budget '{raw}' (must be finite and >= 0)"
+        ));
+    }
+    let scaled = (val * mult).round();
+    if !scaled.is_finite() || scaled < 1.0 {
+        return Ok(None);
+    }
+    if scaled > MAX_DAILY_TOKEN_BUDGET as f64 {
+        return Err(format!(
+            "token budget '{raw}' exceeds maximum of 1T ({MAX_DAILY_TOKEN_BUDGET})"
+        ));
+    }
+    Ok(Some(scaled as u64))
+}
+
+/// Parse a daily API-equivalent USD cost budget such as `"off"`, `"0"`, `"$15.50"`, or `"25"`.
+pub fn parse_cost_budget_usd(raw: &str) -> Result<Option<f64>, String> {
+    let s = raw.trim().replace(',', "");
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "off" | "none" | "disable" | "disabled" | "0" | "$0"
+    ) {
+        return Ok(None);
+    }
+    let stripped = s.strip_prefix('$').unwrap_or(&s).trim();
+    if stripped.is_empty() {
+        return Err("cost budget cannot be empty (use e.g. 15, 12.50, or 'off')".into());
+    }
+    if stripped.starts_with('-') {
+        return Err("cost budget must be positive or 'off'".into());
+    }
+    let val: f64 = stripped
+        .parse()
+        .map_err(|_| format!("bad cost budget '{raw}' (use e.g. 15, 12.50, or off)"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("bad cost budget '{raw}' (must be finite and >= 0)"));
+    }
+    if val == 0.0 {
+        return Ok(None);
+    }
+    let rounded = (val * 100.0).round() / 100.0;
+    if rounded <= 0.0 {
+        return Err(format!("cost budget '{raw}' must be at least $0.01 or off"));
+    }
+    if rounded > MAX_DAILY_COST_BUDGET_USD {
+        return Err(format!(
+            "cost budget '{raw}' exceeds maximum of ${MAX_DAILY_COST_BUDGET_USD:.0}"
+        ));
+    }
+    Ok(Some(rounded))
 }
 
 fn default_interval() -> u64 {
@@ -89,6 +182,8 @@ impl Default for Config {
             antigravity_app_offered: false,
             antigravity_pools: default_antigravity_pools(),
             antigravity_forgotten: Vec::new(),
+            daily_token_budget: None,
+            daily_cost_budget_usd: None,
             accounts: Vec::new(),
         }
     }
@@ -398,5 +493,49 @@ mod tests {
         assert!(!cfg.accounts[0].hidden);
 
         assert!(cfg.set_hidden_matching("unknown-thing", true).is_err());
+    }
+
+    #[test]
+    fn budget_parsing_and_config_roundtrip() {
+        let def = Config::default();
+        let def_json = serde_json::to_string(&def).unwrap();
+        assert!(!def_json.contains("daily_token_budget"));
+        assert!(!def_json.contains("daily_cost_budget_usd"));
+
+        let mut cfg = Config {
+            daily_token_budget: parse_token_budget("200M").unwrap(),
+            daily_cost_budget_usd: parse_cost_budget_usd("$15.505").unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.daily_token_budget, Some(200_000_000));
+        assert_eq!(cfg.daily_cost_budget_usd, Some(15.51));
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.daily_token_budget, Some(200_000_000));
+        assert_eq!(back.daily_cost_budget_usd, Some(15.51));
+
+        assert_eq!(parse_token_budget("off").unwrap(), None);
+        assert_eq!(parse_token_budget("0").unwrap(), None);
+        assert_eq!(parse_token_budget("1.5B").unwrap(), Some(1_500_000_000));
+        assert_eq!(parse_token_budget("500k").unwrap(), Some(500_000));
+        assert_eq!(parse_token_budget("1,250,000").unwrap(), Some(1_250_000));
+        assert!(parse_token_budget("-100").is_err());
+        assert!(parse_token_budget("NaN").is_err());
+        assert!(parse_token_budget("2000B").is_err());
+        assert!(parse_token_budget("").is_err());
+
+        assert_eq!(parse_cost_budget_usd("none").unwrap(), None);
+        assert_eq!(parse_cost_budget_usd("$0").unwrap(), None);
+        assert_eq!(parse_cost_budget_usd("25").unwrap(), Some(25.0));
+        assert!(parse_cost_budget_usd("-5").is_err());
+        assert!(parse_cost_budget_usd("inf").is_err());
+        assert!(parse_cost_budget_usd("0.001").is_err());
+        assert!(parse_cost_budget_usd("250000").is_err());
+
+        cfg.daily_token_budget = parse_token_budget("none").unwrap();
+        cfg.daily_cost_budget_usd = parse_cost_budget_usd("off").unwrap();
+        assert!(!serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("daily_token_budget"));
     }
 }

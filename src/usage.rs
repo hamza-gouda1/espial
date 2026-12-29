@@ -21,7 +21,7 @@ use crate::pricing::{self, PricingTable};
 use crate::util;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1266,6 +1266,565 @@ pub fn round_pct_1(ratio: Option<f64>) -> Option<f64> {
     ratio.map(|r| (r * 1000.0).round() / 10.0)
 }
 
+fn round_usd_4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn share_pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        ((part as f64 / whole as f64) * 1000.0).round() / 10.0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct OverviewAccum {
+    counts: TokenCounts,
+    priced_cost_usd: f64,
+    has_priced: bool,
+    cache_savings_usd: f64,
+    has_savings: bool,
+    priced_cache_read_tokens: u64,
+    priced_tokens: u64,
+    unpriced_tokens: u64,
+    providers: BTreeSet<UsageProvider>,
+}
+
+impl OverviewAccum {
+    fn add(
+        &mut self,
+        provider: UsageProvider,
+        counts: TokenCounts,
+        est_cost: Option<f64>,
+        cache_savings: Option<f64>,
+    ) {
+        self.counts.add_assign(counts);
+        self.providers.insert(provider);
+        let tok = counts.total();
+        match est_cost {
+            Some(c) if c.is_finite() => {
+                self.priced_cost_usd += c;
+                self.has_priced = true;
+                self.priced_tokens = self.priced_tokens.saturating_add(tok);
+                self.priced_cache_read_tokens = self
+                    .priced_cache_read_tokens
+                    .saturating_add(counts.cache_read);
+            }
+            _ => {
+                self.unpriced_tokens = self.unpriced_tokens.saturating_add(tok);
+            }
+        }
+        if let Some(s) = cache_savings.filter(|v| v.is_finite()) {
+            self.cache_savings_usd += s;
+            self.has_savings = true;
+        }
+    }
+
+    fn into_row(self, key: String, period_total: u64) -> OverviewRow {
+        let total = self.counts.total();
+        OverviewRow {
+            key,
+            counts: self.counts,
+            estimated_cost_usd: self.has_priced.then(|| round_usd_4(self.priced_cost_usd)),
+            cache_savings_usd: self
+                .has_savings
+                .then(|| round_usd_4(self.cache_savings_usd)),
+            unpriced_tokens: self.unpriced_tokens,
+            share_pct: share_pct(total, period_total),
+            providers: self.providers.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OverviewRow {
+    pub key: String,
+    pub counts: TokenCounts,
+    pub estimated_cost_usd: Option<f64>,
+    pub cache_savings_usd: Option<f64>,
+    pub unpriced_tokens: u64,
+    pub share_pct: f64,
+    pub providers: Vec<UsageProvider>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComparisonSummary {
+    pub kind: &'static str,
+    pub label: String,
+    pub baseline_tokens: u64,
+    pub baseline_cost_usd: Option<f64>,
+    pub delta_tokens: i64,
+    pub delta_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CacheSavingsSummary {
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_hit_pct: Option<f64>,
+    pub estimated_saved_usd: Option<f64>,
+    pub priced_cache_read_tokens: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeakDay {
+    pub date: String,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OverviewStats {
+    pub period_days: usize,
+    pub active_days: usize,
+    pub avg_tokens_per_active_day: u64,
+    pub avg_tokens_per_request: u64,
+    pub peak_day: Option<PeakDay>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UsageOverview {
+    pub generated_at: i64,
+    pub cache_present: bool,
+    pub cache_updated_at: Option<i64>,
+    pub period_kind: &'static str,
+    pub since: String,
+    pub until: String,
+    pub provider_filter: Option<UsageProvider>,
+    pub available_providers: Vec<UsageProvider>,
+    pub files_by_provider: BTreeMap<UsageProvider, usize>,
+    pub totals: OverviewRow,
+    pub comparison: ComparisonSummary,
+    pub cache_savings: CacheSavingsSummary,
+    pub stats: OverviewStats,
+    pub daily: Vec<OverviewRow>,
+    pub recent_7d: Vec<OverviewRow>,
+    pub providers: Vec<OverviewRow>,
+    pub models: Vec<OverviewRow>,
+    pub unpriced_models: Vec<String>,
+}
+
+fn calendar_dates_between(start_ts: i64, end_ts: i64, max_days: usize) -> Vec<String> {
+    let start_day = util::start_of_utc_day(start_ts);
+    let end_day = util::start_of_utc_day(end_ts);
+    if end_day < start_day {
+        return Vec::new();
+    }
+    let span = ((end_day - start_day) / 86_400) as usize + 1;
+    let first = if span > max_days {
+        end_day - ((max_days - 1) as i64) * 86_400
+    } else {
+        start_day
+    };
+    let mut out = Vec::with_capacity(span.min(max_days));
+    let mut cur = first;
+    while cur <= end_day {
+        out.push(util::utc_date_from_ts(cur));
+        cur = cur.saturating_add(86_400);
+    }
+    out
+}
+
+pub fn build_overview(
+    cache: Option<&UsageCache>,
+    pricing: &PricingTable,
+    period: ReportPeriod,
+    provider_filter: Option<UsageProvider>,
+    now: i64,
+) -> UsageOverview {
+    let (period_kind, since, until) = period.resolve(now);
+    let today_start = util::start_of_utc_day(now);
+    let (since_ts, baseline_start_ts, baseline_end_ts, comp_kind, comp_label, comp_divisor) =
+        match period {
+            ReportPeriod::Today => (
+                today_start,
+                util::utc_days_ago(now, 7),
+                util::utc_days_ago(now, 1),
+                "vs_7d_daily_avg",
+                "vs 7d daily avg".to_string(),
+                7.0_f64,
+            ),
+            ReportPeriod::Week => (
+                util::utc_days_ago(now, 6),
+                util::utc_days_ago(now, 13),
+                util::utc_days_ago(now, 7),
+                "vs_prior_7d",
+                "vs prior 7d".to_string(),
+                1.0_f64,
+            ),
+            ReportPeriod::Month => (
+                util::utc_days_ago(now, 29),
+                util::utc_days_ago(now, 59),
+                util::utc_days_ago(now, 30),
+                "vs_prior_30d",
+                "vs prior 30d".to_string(),
+                1.0_f64,
+            ),
+            ReportPeriod::Since(ts) => {
+                let s = util::start_of_utc_day(ts);
+                let span_days = ((today_start - s) / 86_400 + 1).max(1);
+                (
+                    s,
+                    s.saturating_sub(span_days.saturating_mul(86_400)),
+                    s.saturating_sub(86_400),
+                    "vs_prior_period",
+                    format!("vs prior {span_days}d"),
+                    1.0_f64,
+                )
+            }
+        };
+    let baseline_since = util::utc_date_from_ts(baseline_start_ts);
+    let baseline_until = util::utc_date_from_ts(baseline_end_ts);
+    let recent_7d_since = util::utc_date_from_ts(util::utc_days_ago(now, 6));
+
+    let mut available_set: BTreeSet<UsageProvider> = BTreeSet::new();
+    let mut files_by_provider: BTreeMap<UsageProvider, usize> = BTreeMap::new();
+    let mut total_acc = OverviewAccum::default();
+    let mut baseline_acc = OverviewAccum::default();
+    let mut daily_map: BTreeMap<String, OverviewAccum> = BTreeMap::new();
+    let mut recent_7d_map: BTreeMap<String, OverviewAccum> = BTreeMap::new();
+    let mut provider_map: BTreeMap<UsageProvider, OverviewAccum> = BTreeMap::new();
+    let mut model_map: BTreeMap<String, OverviewAccum> = BTreeMap::new();
+
+    if let Some(cache) = cache {
+        for f in cache.files.values() {
+            let matches_filter = provider_filter.is_none_or(|p| f.provider == p);
+            if matches_filter {
+                *files_by_provider.entry(f.provider).or_insert(0) += 1;
+            }
+            for b in &f.buckets {
+                let in_period = b.date >= since && b.date <= until;
+                if in_period && b.counts.total() > 0 {
+                    available_set.insert(f.provider);
+                }
+                if !matches_filter {
+                    continue;
+                }
+                let in_baseline = b.date >= baseline_since && b.date <= baseline_until;
+                let in_recent_7d = b.date >= recent_7d_since && b.date <= until;
+                if !in_period && !in_baseline && !in_recent_7d {
+                    continue;
+                }
+                let est = pricing.estimate_cost(&b.model, &b.counts);
+                let sav = pricing.estimate_cache_savings(&b.model, &b.counts);
+                if in_period {
+                    total_acc.add(f.provider, b.counts, est, sav);
+                    daily_map
+                        .entry(b.date.clone())
+                        .or_default()
+                        .add(f.provider, b.counts, est, sav);
+                    provider_map
+                        .entry(f.provider)
+                        .or_default()
+                        .add(f.provider, b.counts, est, sav);
+                    model_map
+                        .entry(b.model.clone())
+                        .or_default()
+                        .add(f.provider, b.counts, est, sav);
+                }
+                if in_baseline {
+                    baseline_acc.add(f.provider, b.counts, est, sav);
+                }
+                if in_recent_7d {
+                    recent_7d_map
+                        .entry(b.date.clone())
+                        .or_default()
+                        .add(f.provider, b.counts, est, sav);
+                }
+            }
+        }
+    }
+
+    if let Some(p) = provider_filter {
+        if available_set.is_empty() && cache.is_some() {
+            available_set.insert(p);
+        }
+    }
+    let available_providers: Vec<UsageProvider> = available_set.into_iter().collect();
+
+    let period_total = total_acc.counts.total();
+    let cache_savings = CacheSavingsSummary {
+        cache_read_tokens: total_acc.counts.cache_read,
+        cache_write_tokens: total_acc.counts.cache_write,
+        cache_hit_pct: round_pct_1(total_acc.counts.cache_hit_ratio()),
+        estimated_saved_usd: total_acc
+            .has_savings
+            .then(|| round_usd_4(total_acc.cache_savings_usd)),
+        priced_cache_read_tokens: total_acc.priced_cache_read_tokens,
+    };
+    let totals = total_acc.into_row("total".to_string(), period_total);
+
+    let baseline_tokens = (baseline_acc.counts.total() as f64 / comp_divisor).round() as u64;
+    let baseline_cost_usd = baseline_acc
+        .has_priced
+        .then(|| round_usd_4(baseline_acc.priced_cost_usd / comp_divisor));
+    let delta_tokens = (totals.counts.total() as i128 - baseline_tokens as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let delta_pct = (baseline_tokens > 0).then(|| {
+        (((totals.counts.total() as f64 - baseline_tokens as f64) / baseline_tokens as f64)
+            * 1000.0)
+            .round()
+            / 10.0
+    });
+    let comparison = ComparisonSummary {
+        kind: comp_kind,
+        label: comp_label,
+        baseline_tokens,
+        baseline_cost_usd,
+        delta_tokens,
+        delta_pct,
+    };
+
+    // Build daily rows ascending, filling zero-activity calendar days (capped at 90 for `Since`).
+    let mut daily_dates = calendar_dates_between(since_ts, today_start, 90);
+    for d in daily_map.keys() {
+        if !daily_dates.contains(d) {
+            daily_dates.push(d.clone());
+        }
+    }
+    daily_dates.sort();
+    let daily: Vec<OverviewRow> = daily_dates
+        .into_iter()
+        .map(|d| {
+            daily_map
+                .remove(&d)
+                .unwrap_or_default()
+                .into_row(d, period_total)
+        })
+        .collect();
+
+    // Build recent_7d ascending (always 7 calendar days ending today).
+    let recent_7d_dates = calendar_dates_between(util::utc_days_ago(now, 6), today_start, 7);
+    let recent_7d_total: u64 = recent_7d_map
+        .values()
+        .map(|a| a.counts.total())
+        .fold(0u64, u64::saturating_add);
+    let recent_7d: Vec<OverviewRow> = recent_7d_dates
+        .into_iter()
+        .map(|d| {
+            recent_7d_map
+                .remove(&d)
+                .unwrap_or_default()
+                .into_row(d, recent_7d_total)
+        })
+        .collect();
+
+    let period_days = ((today_start - since_ts) / 86_400 + 1).max(1) as usize;
+    let active_days = daily.iter().filter(|r| r.counts.total() > 0).count();
+    let avg_tokens_per_active_day = if active_days > 0 {
+        period_total / active_days as u64
+    } else {
+        0
+    };
+    let avg_tokens_per_request = if totals.counts.requests > 0 {
+        period_total / totals.counts.requests
+    } else {
+        0
+    };
+    let peak_day = daily
+        .iter()
+        .filter(|r| r.counts.total() > 0)
+        .max_by(|a, b| {
+            a.counts
+                .total()
+                .cmp(&b.counts.total())
+                .then_with(|| a.key.cmp(&b.key))
+        })
+        .map(|r| PeakDay {
+            date: r.key.clone(),
+            total_tokens: r.counts.total(),
+            estimated_cost_usd: r.estimated_cost_usd,
+        });
+    let stats = OverviewStats {
+        period_days,
+        active_days,
+        avg_tokens_per_active_day,
+        avg_tokens_per_request,
+        peak_day,
+    };
+
+    let mut providers: Vec<OverviewRow> = provider_map
+        .into_iter()
+        .map(|(p, acc)| acc.into_row(p.name().to_string(), period_total))
+        .collect();
+    providers.sort_by(|a, b| {
+        b.counts
+            .total()
+            .cmp(&a.counts.total())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    let mut models: Vec<OverviewRow> = model_map
+        .into_iter()
+        .map(|(m, acc)| acc.into_row(m, period_total))
+        .collect();
+    models.sort_by(|a, b| {
+        b.counts
+            .total()
+            .cmp(&a.counts.total())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    let mut unpriced_pairs: Vec<(&str, u64)> = models
+        .iter()
+        .filter(|m| m.unpriced_tokens > 0)
+        .map(|m| (m.key.as_str(), m.unpriced_tokens))
+        .collect();
+    unpriced_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let unpriced_models: Vec<String> = unpriced_pairs
+        .into_iter()
+        .map(|(k, _)| k.to_string())
+        .collect();
+
+    UsageOverview {
+        generated_at: now,
+        cache_present: cache.is_some(),
+        cache_updated_at: cache.map(|c| c.updated_at),
+        period_kind,
+        since,
+        until,
+        provider_filter,
+        available_providers,
+        files_by_provider,
+        totals,
+        comparison,
+        cache_savings,
+        stats,
+        daily,
+        recent_7d,
+        providers,
+        models,
+        unpriced_models,
+    }
+}
+
+fn overview_row_to_json(r: &OverviewRow, sanitize_key: fn(&str) -> String) -> Value {
+    let provs: Vec<&str> = r.providers.iter().map(|p| p.name()).collect();
+    json!({
+        "key": sanitize_key(&r.key),
+        "input_tokens": r.counts.input,
+        "output_tokens": r.counts.output,
+        "cache_read_tokens": r.counts.cache_read,
+        "cache_write_tokens": r.counts.cache_write,
+        "total_tokens": r.counts.total(),
+        "requests": r.counts.requests,
+        "cache_hit_pct": round_pct_1(r.counts.cache_hit_ratio()),
+        "estimated_cost_usd": r.estimated_cost_usd,
+        "cache_savings_usd": r.cache_savings_usd,
+        "unpriced_tokens": r.unpriced_tokens,
+        "share_pct": r.share_pct,
+        "providers": provs,
+    })
+}
+
+pub fn overview_to_json(
+    overview: &UsageOverview,
+    row_limit: Option<usize>,
+    sanitize_key: fn(&str) -> String,
+) -> Value {
+    let daily_slice = match row_limit {
+        Some(lim) => &overview.daily[..overview.daily.len().min(lim)],
+        None => &overview.daily[..],
+    };
+    let providers_slice = match row_limit {
+        Some(lim) => &overview.providers[..overview.providers.len().min(lim)],
+        None => &overview.providers[..],
+    };
+    let models_slice = match row_limit {
+        Some(lim) => &overview.models[..overview.models.len().min(lim)],
+        None => &overview.models[..],
+    };
+    let daily_json: Vec<Value> = daily_slice
+        .iter()
+        .map(|r| overview_row_to_json(r, sanitize_key))
+        .collect();
+    let recent_7d_json: Vec<Value> = overview
+        .recent_7d
+        .iter()
+        .map(|r| overview_row_to_json(r, sanitize_key))
+        .collect();
+    let providers_json: Vec<Value> = providers_slice
+        .iter()
+        .map(|r| overview_row_to_json(r, sanitize_key))
+        .collect();
+    let models_json: Vec<Value> = models_slice
+        .iter()
+        .map(|r| overview_row_to_json(r, sanitize_key))
+        .collect();
+    let unpriced_json: Vec<String> = match row_limit {
+        Some(lim) => overview
+            .unpriced_models
+            .iter()
+            .take(lim)
+            .map(|m| sanitize_key(m))
+            .collect(),
+        None => overview
+            .unpriced_models
+            .iter()
+            .map(|m| sanitize_key(m))
+            .collect(),
+    };
+    let available: Vec<&str> = overview
+        .available_providers
+        .iter()
+        .map(|p| p.name())
+        .collect();
+    let files_map: BTreeMap<&str, usize> = overview
+        .files_by_provider
+        .iter()
+        .map(|(p, n)| (p.name(), *n))
+        .collect();
+    let peak_json = overview.stats.peak_day.as_ref().map(|pk| {
+        json!({
+            "date": pk.date,
+            "total_tokens": pk.total_tokens,
+            "estimated_cost_usd": pk.estimated_cost_usd,
+        })
+    });
+    json!({
+        "generated_at": overview.generated_at,
+        "cache_present": overview.cache_present,
+        "cache_updated_at": overview.cache_updated_at,
+        "period": overview.period_kind,
+        "since": overview.since,
+        "until": overview.until,
+        "provider_filter": overview.provider_filter.map(UsageProvider::name),
+        "available_providers": available,
+        "cost_basis": pricing::COST_BASIS,
+        "cost_disclaimer": pricing::COST_DISCLAIMER,
+        "files_by_provider": files_map,
+        "totals": overview_row_to_json(&overview.totals, sanitize_key),
+        "comparison": {
+            "kind": overview.comparison.kind,
+            "label": overview.comparison.label,
+            "baseline_tokens": overview.comparison.baseline_tokens,
+            "baseline_cost_usd": overview.comparison.baseline_cost_usd,
+            "delta_tokens": overview.comparison.delta_tokens,
+            "delta_pct": overview.comparison.delta_pct,
+        },
+        "cache_savings": {
+            "cache_read_tokens": overview.cache_savings.cache_read_tokens,
+            "cache_write_tokens": overview.cache_savings.cache_write_tokens,
+            "cache_hit_pct": overview.cache_savings.cache_hit_pct,
+            "estimated_saved_usd": overview.cache_savings.estimated_saved_usd,
+            "priced_cache_read_tokens": overview.cache_savings.priced_cache_read_tokens,
+        },
+        "stats": {
+            "period_days": overview.stats.period_days,
+            "active_days": overview.stats.active_days,
+            "avg_tokens_per_active_day": overview.stats.avg_tokens_per_active_day,
+            "avg_tokens_per_request": overview.stats.avg_tokens_per_request,
+            "peak_day": peak_json,
+        },
+        "daily": daily_json,
+        "recent_7d": recent_7d_json,
+        "providers": providers_json,
+        "models": models_json,
+        "unpriced_models": unpriced_json,
+    })
+}
+
 pub fn report_to_json(
     report: &UsageReport,
     row_limit: Option<usize>,
@@ -1347,13 +1906,23 @@ pub fn today_summary_from_cache(
         None,
         now,
     );
+    let week_report = build_report(
+        Some(cache),
+        pricing,
+        ReportPeriod::Week,
+        GroupBy::Day,
+        None,
+        now,
+    );
     let total = report.totals.counts.total();
-    if total == 0 {
+    let week_total = week_report.totals.counts.total();
+    if total == 0 && week_total == 0 {
         return None;
     }
     Some(json!({
         "date": report.since,
         "total_tokens": total,
+        "week_total_tokens": week_total,
         "input_tokens": report.totals.counts.input,
         "output_tokens": report.totals.counts.output,
         "cache_read_tokens": report.totals.counts.cache_read,
@@ -1742,5 +2311,188 @@ mod tests {
         let cache = refresh_cache_at(&cp, &lp, &sources, 1000, false).unwrap();
         assert_eq!(cache.stats.oversized_lines, 1);
         assert_eq!(total_for(&cache, UsageProvider::Claude, None).input, 12);
+    }
+
+    fn make_overview_fixture(now: i64) -> UsageCache {
+        let d = |days_ago: i64| util::utc_date_from_ts(util::utc_days_ago(now, days_ago));
+        let mut files = BTreeMap::new();
+        files.insert(
+            "1:1".to_string(),
+            CachedFile {
+                dev: 1,
+                ino: 1,
+                provider: UsageProvider::Claude,
+                offset: 100,
+                size: 100,
+                mtime_secs: now,
+                buckets: vec![
+                    // Today: 1,000,000 input + 500,000 output + 2,000,000 cache_read + 500,000 cache_write = 4,000,000
+                    DailyModelBucket {
+                        date: d(0),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: TokenCounts {
+                            input: 1_000_000,
+                            output: 500_000,
+                            cache_read: 2_000_000,
+                            cache_write: 500_000,
+                            requests: 4,
+                        },
+                    },
+                    // 2 days ago: 1,400,000 total (in week & 7d baseline for today)
+                    DailyModelBucket {
+                        date: d(2),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: TokenCounts {
+                            input: 400_000,
+                            output: 200_000,
+                            cache_read: 800_000,
+                            cache_write: 0,
+                            requests: 2,
+                        },
+                    },
+                    // 10 days ago: 2,000,000 total (in prior 7d & month)
+                    DailyModelBucket {
+                        date: d(10),
+                        model: "claude-opus-5-6".into(),
+                        counts: TokenCounts {
+                            input: 500_000,
+                            output: 100_000,
+                            cache_read: 1_400_000,
+                            cache_write: 0,
+                            requests: 2,
+                        },
+                    },
+                ],
+                claude_dedup: None,
+                codex_state: None,
+            },
+        );
+        files.insert(
+            "1:2".to_string(),
+            CachedFile {
+                dev: 1,
+                ino: 2,
+                provider: UsageProvider::Antigravity,
+                offset: 50,
+                size: 50,
+                mtime_secs: now,
+                buckets: vec![DailyModelBucket {
+                    date: d(0),
+                    model: "gemini-4-neon-xhigh".into(),
+                    counts: TokenCounts {
+                        input: 1_000_000,
+                        output: 200_000,
+                        cache_read: 800_000,
+                        cache_write: 0,
+                        requests: 5,
+                    },
+                }],
+                claude_dedup: None,
+                codex_state: None,
+            },
+        );
+        UsageCache {
+            schema_version: CACHE_SCHEMA_VERSION,
+            updated_at: now,
+            files,
+            stats: CacheStats::default(),
+        }
+    }
+
+    #[test]
+    fn overview_today_week_month_since_and_filter() {
+        let now = util::parse_iso8601("2026-12-29T12:00:00Z").unwrap();
+        let cache = make_overview_fixture(now);
+        let pricing = PricingTable::default();
+
+        // Today: Claude 4M + AG 2M = 6M. Baseline prior 7d [d-7..d-1] = 1.4M / 7 = 200K/day.
+        let ov_today = build_overview(Some(&cache), &pricing, ReportPeriod::Today, None, now);
+        assert!(ov_today.cache_present);
+        assert_eq!(ov_today.totals.counts.total(), 6_000_000);
+        assert_eq!(ov_today.daily.len(), 1);
+        assert_eq!(ov_today.recent_7d.len(), 7);
+        assert_eq!(ov_today.comparison.kind, "vs_7d_daily_avg");
+        assert_eq!(ov_today.comparison.baseline_tokens, 200_000);
+        assert_eq!(ov_today.comparison.delta_tokens, 5_800_000);
+        assert_eq!(ov_today.comparison.delta_pct, Some(2900.0));
+        assert_eq!(
+            ov_today.available_providers,
+            vec![UsageProvider::Claude, UsageProvider::Antigravity]
+        );
+        assert_eq!(ov_today.unpriced_models, vec!["gemini-4-neon-xhigh"]);
+        assert_eq!(ov_today.totals.unpriced_tokens, 2_000_000);
+        // Claude sonnet-5-6 today savings: 2M*(2.0-0.10) - 0.5M*(2.50-2.0) = 3.80 - 0.25 = 3.55
+        assert!((ov_today.cache_savings.estimated_saved_usd.unwrap() - 3.55).abs() < 1e-4);
+        assert_eq!(ov_today.cache_savings.priced_cache_read_tokens, 2_000_000);
+        assert_eq!(ov_today.stats.peak_day.as_ref().unwrap().date, "2026-12-29");
+        assert_eq!(ov_today.stats.avg_tokens_per_request, 6_000_000 / 9);
+
+        // Week: 6M (d0) + 1.4M (d2) = 7.4M; prior 7d [d-13..d-7] = 2M (d10).
+        let ov_week = build_overview(Some(&cache), &pricing, ReportPeriod::Week, None, now);
+        assert_eq!(ov_week.totals.counts.total(), 7_400_000);
+        assert_eq!(ov_week.daily.len(), 7);
+        assert_eq!(
+            ov_week.daily.iter().map(|r| r.counts.total()).sum::<u64>(),
+            7_400_000
+        );
+        assert_eq!(ov_week.stats.active_days, 2);
+        assert_eq!(ov_week.stats.avg_tokens_per_active_day, 3_700_000);
+        assert_eq!(ov_week.comparison.kind, "vs_prior_7d");
+        assert_eq!(ov_week.comparison.baseline_tokens, 2_000_000);
+        assert_eq!(ov_week.comparison.delta_pct, Some(270.0));
+
+        // Filtered by Claude: available_providers still lists BOTH providers!
+        let ov_cl = build_overview(
+            Some(&cache),
+            &pricing,
+            ReportPeriod::Today,
+            Some(UsageProvider::Claude),
+            now,
+        );
+        assert_eq!(ov_cl.totals.counts.total(), 4_000_000);
+        assert_eq!(
+            ov_cl.available_providers,
+            vec![UsageProvider::Claude, UsageProvider::Antigravity]
+        );
+        assert!(ov_cl.unpriced_models.is_empty());
+
+        // Month: 9.4M total, 30 daily slots, zero baseline -> delta_pct is None.
+        let ov_mo = build_overview(Some(&cache), &pricing, ReportPeriod::Month, None, now);
+        assert_eq!(ov_mo.totals.counts.total(), 9_400_000);
+        assert_eq!(ov_mo.daily.len(), 30);
+        assert_eq!(ov_mo.comparison.baseline_tokens, 0);
+        assert_eq!(ov_mo.comparison.delta_pct, None);
+
+        // Since 3 days ago: 4-day window, zero baseline.
+        let ov_since = build_overview(
+            Some(&cache),
+            &pricing,
+            ReportPeriod::Since(util::utc_days_ago(now, 3)),
+            None,
+            now,
+        );
+        assert_eq!(ov_since.stats.period_days, 4);
+        assert_eq!(ov_since.daily.len(), 4);
+        assert_eq!(ov_since.comparison.label, "vs prior 4d");
+
+        // today_summary_from_cache includes week_total_tokens and survives empty today if week > 0.
+        let ut = today_summary_from_cache(&cache, &pricing, now).unwrap();
+        assert_eq!(ut["total_tokens"], 6_000_000);
+        assert_eq!(ut["week_total_tokens"], 7_400_000);
+
+        let tomorrow = now + 86_400;
+        let ut_tomorrow = today_summary_from_cache(&cache, &pricing, tomorrow).unwrap();
+        assert_eq!(ut_tomorrow["total_tokens"], 0);
+        assert_eq!(ut_tomorrow["week_total_tokens"], 7_400_000);
+
+        // Empty cache returns None from today_summary_from_cache.
+        let empty = UsageCache::empty(now);
+        assert!(today_summary_from_cache(&empty, &pricing, now).is_none());
+
+        // overview_to_json sanitizes keys and honors row_limit.
+        let j = overview_to_json(&ov_today, Some(1), |s| format!("clean:{s}"));
+        assert_eq!(j["models"].as_array().unwrap().len(), 1);
+        assert_eq!(j["models"][0]["key"], "clean:claude-sonnet-5-6");
+        assert_eq!(j["unpriced_models"][0], "clean:gemini-4-neon-xhigh");
     }
 }
