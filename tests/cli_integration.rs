@@ -637,6 +637,9 @@ fn report_cli_formats_periods_pricing_overrides_and_privacy() {
             .status
             .success()
     );
+    assert!(!run_espial(&env, &["report", "--since", "2099-01-01"])
+        .status
+        .success());
 
     // `espial report --overview --cached` supports json, table, and md.
     let ov_j_out = run_espial(

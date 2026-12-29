@@ -685,10 +685,14 @@ impl Server {
         };
         let since_opt = match args.get("since") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(
-                util::parse_date_ymd(s)
-                    .ok_or_else(|| InvalidParam("invalid since: expected YYYY-MM-DD".into()))?,
-            ),
+            Some(Value::String(s)) => {
+                let ts = util::parse_date_ymd(s)
+                    .ok_or_else(|| InvalidParam("invalid since: expected YYYY-MM-DD".into()))?;
+                if ts > util::start_of_utc_day(now) {
+                    return Err(InvalidParam("since date cannot be in the future".into()));
+                }
+                Some(ts)
+            }
             _ => return Err(InvalidParam("since must be a string".into())),
         };
         if period_opt.is_some() && since_opt.is_some() {
@@ -2579,6 +2583,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"group_by":"project"}}}"#,
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"limit":0}}}"#,
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"limit":101}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_usage_report","arguments":{"since":"2099-01-01"}}}"#,
         ];
         for raw in bad_cases {
             let r = srv.handle_raw_line(raw, 1_700_000_000, 10).unwrap();

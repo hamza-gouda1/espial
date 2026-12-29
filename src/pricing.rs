@@ -55,16 +55,15 @@ impl ModelPrice {
             + (counts.cache_write as f64 / MTOK) * self.cache_write_per_mtok
     }
 
-    pub fn estimate_cache_savings_usd(&self, counts: &TokenCounts) -> f64 {
-        if counts.cache_read == 0 {
-            return 0.0;
-        }
+    /// Signed net cache savings (USD): read savings minus any cache-write surcharge.
+    /// May be negative for write-only buckets so callers aggregating across days/files
+    /// compute true net savings before clamping the final total to `>= 0.0`.
+    pub fn estimate_cache_savings_signed_usd(&self, counts: &TokenCounts) -> f64 {
         const MTOK: f64 = 1_000_000.0;
         let read_savings = (self.input_per_mtok - self.cache_read_per_mtok).max(0.0);
         let write_surcharge = (self.cache_write_per_mtok - self.input_per_mtok).max(0.0);
-        ((counts.cache_read as f64 / MTOK) * read_savings
-            - (counts.cache_write as f64 / MTOK) * write_surcharge)
-            .max(0.0)
+        (counts.cache_read as f64 / MTOK) * read_savings
+            - (counts.cache_write as f64 / MTOK) * write_surcharge
     }
 }
 
@@ -224,9 +223,9 @@ impl PricingTable {
         self.lookup(model).map(|p| p.estimate_usd(counts))
     }
 
-    pub fn estimate_cache_savings(&self, model: &str, counts: &TokenCounts) -> Option<f64> {
+    pub fn estimate_cache_savings_signed(&self, model: &str, counts: &TokenCounts) -> Option<f64> {
         self.lookup(model)
-            .map(|p| p.estimate_cache_savings_usd(counts))
+            .map(|p| p.estimate_cache_savings_signed_usd(counts))
     }
 }
 
@@ -407,11 +406,11 @@ mod tests {
             requests: 2,
         };
         let s_claude = table
-            .estimate_cache_savings("claude-sonnet-5-6", &anthropic_counts)
+            .estimate_cache_savings_signed("claude-sonnet-5-6", &anthropic_counts)
             .unwrap();
         assert!((s_claude - 3.30).abs() < 1e-9, "got {s_claude}");
 
-        // Zero cache_read always yields 0.0 even with cache_write surcharge.
+        // Zero cache_read with cache_write surcharge returns negative signed delta.
         let no_read = TokenCounts {
             input: 100_000,
             output: 10_000,
@@ -419,11 +418,13 @@ mod tests {
             cache_write: 500_000,
             requests: 1,
         };
-        assert_eq!(
-            table
-                .estimate_cache_savings("claude-sonnet-5-6", &no_read)
-                .unwrap(),
-            0.0
+        assert!(
+            (table
+                .estimate_cache_savings_signed("claude-sonnet-5-6", &no_read)
+                .unwrap()
+                + 0.25)
+                .abs()
+                < 1e-9
         );
 
         // OpenAI/Codex gpt-5-codex: input=1.25, cache_read=0.125, cache_write=0.0
@@ -436,13 +437,13 @@ mod tests {
             requests: 3,
         };
         let s_codex = table
-            .estimate_cache_savings("gpt-5-codex", &codex_counts)
+            .estimate_cache_savings_signed("gpt-5-codex", &codex_counts)
             .unwrap();
         assert!((s_codex - 2.25).abs() < 1e-9, "got {s_codex}");
 
         // Unpriced internal Antigravity models return None.
         assert!(table
-            .estimate_cache_savings("gemini-4-neon-xhigh", &codex_counts)
+            .estimate_cache_savings_signed("gemini-4-neon-xhigh", &codex_counts)
             .is_none());
 
         // Custom override applies to cache savings too.
@@ -454,12 +455,12 @@ mod tests {
         .unwrap();
         let ov = PricingTable::load_from(&p_ov).unwrap();
         let s_ov = ov
-            .estimate_cache_savings("gemini-4-neon-xhigh", &codex_counts)
+            .estimate_cache_savings_signed("gemini-4-neon-xhigh", &codex_counts)
             .unwrap();
         assert!((s_ov - 7.0).abs() < 1e-9, "got {s_ov}");
         let _ = fs::remove_file(&p_ov);
 
-        // Heavy cache_write surcharge cannot push savings negative.
+        // Heavy cache_write surcharge produces negative signed value (clamped by overview caller).
         let heavy_write = TokenCounts {
             input: 0,
             output: 0,
@@ -467,11 +468,24 @@ mod tests {
             cache_write: 10_000_000,
             requests: 1,
         };
-        assert_eq!(
+        assert!(
             table
-                .estimate_cache_savings("claude-sonnet-5-6", &heavy_write)
-                .unwrap(),
-            0.0
+                .estimate_cache_savings_signed("claude-sonnet-5-6", &heavy_write)
+                .unwrap()
+                < 0.0
         );
+
+        // Signed helper preserves write-only surcharge so multi-day aggregation nets accurately.
+        let write_only = TokenCounts {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 10_000_000,
+            requests: 1,
+        };
+        let signed = table
+            .estimate_cache_savings_signed("claude-sonnet-5-6", &write_only)
+            .unwrap();
+        assert!((signed + 5.0).abs() < 1e-9, "got {signed}");
     }
 }

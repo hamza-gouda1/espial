@@ -1020,7 +1020,11 @@ fn overview_budgets_json(
     now: i64,
 ) -> Option<Value> {
     let cfg = cfg?;
-    if cfg.daily_token_budget.is_none() && cfg.daily_cost_budget_usd.is_none() {
+    let tok_budget = cfg.daily_token_budget.filter(|&v| v > 0);
+    let cost_budget = cfg
+        .daily_cost_budget_usd
+        .filter(|v| v.is_finite() && *v > 0.0);
+    if tok_budget.is_none() && cost_budget.is_none() {
         return None;
     }
     let today_report = cache.map(|c| {
@@ -1041,8 +1045,8 @@ fn overview_budgets_json(
         .as_ref()
         .and_then(|r| r.totals.estimated_cost_usd);
     Some(json!({
-        "daily_token_budget": cfg.daily_token_budget,
-        "daily_cost_budget_usd": cfg.daily_cost_budget_usd,
+        "daily_token_budget": tok_budget,
+        "daily_cost_budget_usd": cost_budget,
         "today_tokens": today_tokens,
         "today_cost_usd": today_cost,
     }))
@@ -1148,7 +1152,7 @@ fn render_overview_table(overview: &usage::UsageOverview, budgets: Option<&Value
 
     if let Some(b) = budgets {
         println!("\n{}", paint("1", "DAILY BUDGETS"));
-        if let Some(lim) = b["daily_token_budget"].as_u64() {
+        if let Some(lim) = b["daily_token_budget"].as_u64().filter(|&v| v > 0) {
             let used = b["today_tokens"].as_u64().unwrap_or(0);
             let pct = (used as f64 / lim as f64) * 100.0;
             let bar = unicode_bar(used.min(lim), lim, 18);
@@ -1167,7 +1171,10 @@ fn render_overview_table(overview: &usage::UsageOverview, budgets: Option<&Value
                 pct
             );
         }
-        if let Some(lim) = b["daily_cost_budget_usd"].as_f64() {
+        if let Some(lim) = b["daily_cost_budget_usd"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
             let used = b["today_cost_usd"].as_f64().unwrap_or(0.0);
             let pct = (used / lim) * 100.0;
             let bar = unicode_bar(
@@ -1494,6 +1501,11 @@ fn cmd_report(rest: &[String]) -> Result<(), String> {
 
     let pricing = PricingTable::load_strict()?;
     let now = util::now();
+    if let ReportPeriod::Since(ts) = period {
+        if ts > util::start_of_utc_day(now) {
+            return Err("bad --since: date cannot be in the future".into());
+        }
+    }
     let cache = if a.has(&["--cached"]) {
         usage::load_cache_readonly(&usage::cache_path())
     } else {

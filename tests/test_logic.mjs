@@ -393,6 +393,17 @@ const urg = activeUrgency(agActiveDepleting, now);
 assert.equal(urg.kind, 'depleting');
 assert.equal(urg.shortWindow, '5h');
 assert.equal(activeUrgency({...agActiveDepleting, offline: 'closed'}, now), null);
+// Expired reset timestamp must yield null secsUntilReset (never "resets in now")
+assert.equal(
+    activeUrgency(
+        {
+            ...agActiveDepleting,
+            windows: [{name: '5h', left_pct: 0, resets_at: now - 60, window_mins: 300}],
+        },
+        now
+    ).secsUntilReset,
+    null
+);
 
 const recs = switchRecommendations(
     [agActiveDepleting, agRefilled],

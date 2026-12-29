@@ -154,7 +154,7 @@ export function activeUrgency(acc, now) {
             emptyAt: st.kind === 'depleting' ? st.emptyAt : null,
             resetsAt: w.resets_at ?? null,
             secsUntilEmpty: st.kind === 'depleting' ? st.emptyAt - now : 0,
-            secsUntilReset: w.resets_at ? w.resets_at - now : null,
+            secsUntilReset: (w.resets_at && w.resets_at > now) ? w.resets_at - now : null,
         };
         if (!best) {
             best = entry;

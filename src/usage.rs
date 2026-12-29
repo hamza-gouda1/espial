@@ -1329,7 +1329,7 @@ impl OverviewAccum {
             estimated_cost_usd: self.has_priced.then(|| round_usd_4(self.priced_cost_usd)),
             cache_savings_usd: self
                 .has_savings
-                .then(|| round_usd_4(self.cache_savings_usd)),
+                .then(|| round_usd_4(self.cache_savings_usd.max(0.0))),
             unpriced_tokens: self.unpriced_tokens,
             share_pct: share_pct(total, period_total),
             providers: self.providers.into_iter().collect(),
@@ -1494,6 +1494,9 @@ pub fn build_overview(
                 *files_by_provider.entry(f.provider).or_insert(0) += 1;
             }
             for b in &f.buckets {
+                if util::parse_date_ymd(&b.date).is_none() {
+                    continue;
+                }
                 let in_period = b.date >= since && b.date <= until;
                 if in_period && b.counts.total() > 0 {
                     available_set.insert(f.provider);
@@ -1507,7 +1510,7 @@ pub fn build_overview(
                     continue;
                 }
                 let est = pricing.estimate_cost(&b.model, &b.counts);
-                let sav = pricing.estimate_cache_savings(&b.model, &b.counts);
+                let sav = pricing.estimate_cache_savings_signed(&b.model, &b.counts);
                 if in_period {
                     total_acc.add(f.provider, b.counts, est, sav);
                     daily_map
@@ -1550,30 +1553,41 @@ pub fn build_overview(
         cache_hit_pct: round_pct_1(total_acc.counts.cache_hit_ratio()),
         estimated_saved_usd: total_acc
             .has_savings
-            .then(|| round_usd_4(total_acc.cache_savings_usd)),
+            .then(|| round_usd_4(total_acc.cache_savings_usd.max(0.0))),
         priced_cache_read_tokens: total_acc.priced_cache_read_tokens,
     };
     let totals = total_acc.into_row("total".to_string(), period_total);
 
-    let baseline_tokens = (baseline_acc.counts.total() as f64 / comp_divisor).round() as u64;
-    let baseline_cost_usd = baseline_acc
-        .has_priced
-        .then(|| round_usd_4(baseline_acc.priced_cost_usd / comp_divisor));
-    let delta_tokens = (totals.counts.total() as i128 - baseline_tokens as i128)
-        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    let delta_pct = (baseline_tokens > 0).then(|| {
-        (((totals.counts.total() as f64 - baseline_tokens as f64) / baseline_tokens as f64)
-            * 1000.0)
-            .round()
-            / 10.0
-    });
-    let comparison = ComparisonSummary {
-        kind: comp_kind,
-        label: comp_label,
-        baseline_tokens,
-        baseline_cost_usd,
-        delta_tokens,
-        delta_pct,
+    let comparison = if since_ts > today_start {
+        ComparisonSummary {
+            kind: "no_baseline",
+            label: "future window".into(),
+            baseline_tokens: 0,
+            baseline_cost_usd: None,
+            delta_tokens: 0,
+            delta_pct: None,
+        }
+    } else {
+        let baseline_tokens = (baseline_acc.counts.total() as f64 / comp_divisor).round() as u64;
+        let baseline_cost_usd = baseline_acc
+            .has_priced
+            .then(|| round_usd_4(baseline_acc.priced_cost_usd / comp_divisor));
+        let delta_tokens = (totals.counts.total() as i128 - baseline_tokens as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let delta_pct = (baseline_tokens > 0).then(|| {
+            (((totals.counts.total() as f64 - baseline_tokens as f64) / baseline_tokens as f64)
+                * 1000.0)
+                .round()
+                / 10.0
+        });
+        ComparisonSummary {
+            kind: comp_kind,
+            label: comp_label,
+            baseline_tokens,
+            baseline_cost_usd,
+            delta_tokens,
+            delta_pct,
+        }
     };
 
     // Build daily rows ascending, filling zero-activity calendar days (capped at 90 for `Since`).
@@ -1718,7 +1732,7 @@ pub fn overview_to_json(
     sanitize_key: fn(&str) -> String,
 ) -> Value {
     let daily_slice = match row_limit {
-        Some(lim) => &overview.daily[..overview.daily.len().min(lim)],
+        Some(lim) => &overview.daily[overview.daily.len().saturating_sub(lim)..],
         None => &overview.daily[..],
     };
     let providers_slice = match row_limit {
@@ -1771,7 +1785,7 @@ pub fn overview_to_json(
         .collect();
     let peak_json = overview.stats.peak_day.as_ref().map(|pk| {
         json!({
-            "date": pk.date,
+            "date": sanitize_key(&pk.date),
             "total_tokens": pk.total_tokens,
             "estimated_cost_usd": pk.estimated_cost_usd,
         })
@@ -2488,5 +2502,85 @@ mod tests {
         assert_eq!(j["models"].as_array().unwrap().len(), 1);
         assert_eq!(j["models"][0]["key"], "clean:claude-sonnet-5-6");
         assert_eq!(j["unpriced_models"][0], "clean:gemini-4-neon-xhigh");
+        assert_eq!(j["stats"]["peak_day"]["date"], "clean:2026-12-29");
+    }
+
+    #[test]
+    fn overview_nets_cache_savings_across_days_rejects_bad_dates_and_tails_daily() {
+        let now = util::parse_iso8601("2026-12-29T12:00:00Z").unwrap();
+        let d = |days_ago: i64| util::utc_date_from_ts(util::utc_days_ago(now, days_ago));
+        let mut files = BTreeMap::new();
+        files.insert(
+            "1:1".to_string(),
+            CachedFile {
+                dev: 1,
+                ino: 1,
+                provider: UsageProvider::Claude,
+                offset: 100,
+                size: 100,
+                mtime_secs: now,
+                buckets: vec![
+                    // Day 1: write-only surcharge on claude-sonnet-5-6: 10M * (2.5 - 2.0) = -$5.00
+                    DailyModelBucket {
+                        date: d(1),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: TokenCounts {
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 10_000_000,
+                            requests: 1,
+                        },
+                    },
+                    // Day 0: read-only savings on claude-sonnet-5-6: 10M * (2.0 - 0.1) = +$19.00
+                    DailyModelBucket {
+                        date: d(0),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: TokenCounts {
+                            input: 0,
+                            output: 0,
+                            cache_read: 10_000_000,
+                            cache_write: 0,
+                            requests: 1,
+                        },
+                    },
+                    // Crafted malformed date string that passes lexicographic bounds
+                    DailyModelBucket {
+                        date: "2026-12-25\x1b[31m Bearer sk-secret123456".into(),
+                        model: "claude-sonnet-5-6".into(),
+                        counts: TokenCounts {
+                            input: 999_999_999,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            requests: 1,
+                        },
+                    },
+                ],
+                claude_dedup: None,
+                codex_state: None,
+            },
+        );
+        let cache = UsageCache {
+            schema_version: CACHE_SCHEMA_VERSION,
+            updated_at: now,
+            files,
+            stats: CacheStats::default(),
+        };
+        let pricing = PricingTable::default();
+        let ov = build_overview(Some(&cache), &pricing, ReportPeriod::Week, None, now);
+        // Net savings across the two days must be $19.00 - $5.00 = $14.00, NOT $19.00.
+        assert!((ov.cache_savings.estimated_saved_usd.unwrap() - 14.0).abs() < 1e-4);
+        // Crafted date bucket must be ignored completely.
+        assert_eq!(ov.totals.counts.total(), 20_000_000);
+        // Truncating daily with row_limit=2 keeps the NEWEST 2 days (d(1) and d(0)).
+        let j = overview_to_json(&ov, Some(2), |s| s.to_string());
+        let dates: Vec<&str> = j["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(dates, vec![d(1), d(0)]);
     }
 }

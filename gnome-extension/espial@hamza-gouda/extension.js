@@ -231,8 +231,10 @@ class QuotaIndicator extends PanelMenu.Button {
         this._usageProvider = null; // null | 'antigravity' | 'claude' | 'codex'
         this._usageCache = new Map();
         this._usageLoading = false;
+        this._usageScanning = false;
         this._usageError = null;
         this._usageReqId = 0;
+        this._pendingUsageMonitorReload = false;
         this._usageShowAllModels = false;
         this._usageShowAllDays = false;
         this._copiedTimer = 0;
@@ -388,11 +390,8 @@ class QuotaIndicator extends PanelMenu.Button {
                     const name = f?.get_basename() ?? '';
                     if (name !== 'config.json' && name !== 'state.json' && name !== 'usage-cache.json')
                         return;
-                    if (name === 'usage-cache.json') {
-                        this._usageCache.clear();
-                        if (this.menu.isOpen && this._view === 'usage')
-                            this._loadUsageOverview(false);
-                    }
+                    if (name === 'usage-cache.json' && !this._usageScanning)
+                        this._pendingUsageMonitorReload = true;
                     this._scheduleMonitorRefresh();
                 });
                 this._monitors.push({mon, sig});
@@ -407,6 +406,14 @@ class QuotaIndicator extends PanelMenu.Button {
             GLib.source_remove(this._monitorDebounceId);
         this._monitorDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
             this._monitorDebounceId = 0;
+            if (this._pendingUsageMonitorReload) {
+                this._pendingUsageMonitorReload = false;
+                if (!this._usageScanning) {
+                    this._usageCache.clear();
+                    if (this.menu.isOpen && this._view === 'usage')
+                        this._loadUsageOverview(false);
+                }
+            }
             this.refresh(false);
             return GLib.SOURCE_REMOVE;
         });
@@ -1203,6 +1210,7 @@ class QuotaIndicator extends PanelMenu.Button {
         }
         const reqId = ++this._usageReqId;
         this._usageLoading = true;
+        this._usageScanning = Boolean(forceScan);
         this._usageError = null;
         if (this.menu.isOpen && this._view === 'usage')
             this._renderMenu();
@@ -1217,6 +1225,7 @@ class QuotaIndicator extends PanelMenu.Button {
             if (reqId !== this._usageReqId)
                 return;
             this._usageLoading = false;
+            this._usageScanning = false;
             try {
                 if (!ok)
                     throw new Error(err?.trim() || 'command failed');
@@ -1692,7 +1701,7 @@ class QuotaIndicator extends PanelMenu.Button {
             }
 
             if (rec.urgency?.kind === 'depleting') {
-                const resetPart = rec.urgency.secsUntilReset ? ` (resets in ${fmtDur(rec.urgency.secsUntilReset)})` : '';
+                const resetPart = rec.urgency.secsUntilReset > 0 ? ` (resets in ${fmtDur(rec.urgency.secsUntilReset)})` : '';
                 block.add_child(wrap(
                     `${rec.current.label}: ${rec.urgency.shortWindow} hits 0% ${fmtWhen(rec.urgency.emptyAt, now)}${resetPart}`,
                     'esp-tiny esp-warn-text',
@@ -1855,7 +1864,7 @@ class QuotaIndicator extends PanelMenu.Button {
         if (acc.in_app && !acc.offline && !acc.error) {
             const urgency = activeUrgency(acc, now);
             if (urgency?.kind === 'depleting') {
-                const resetPart = urgency.secsUntilReset ? ` · resets in ${fmtDur(urgency.secsUntilReset)}` : '';
+                const resetPart = urgency.secsUntilReset > 0 ? ` · resets in ${fmtDur(urgency.secsUntilReset)}` : '';
                 col.add_child(wrap(
                     `${urgency.windowName} pace: hits 0% ${fmtWhen(urgency.emptyAt, now)}${resetPart}`,
                     'esp-tiny esp-warn-text',
@@ -2206,12 +2215,17 @@ class QuotaIndicator extends PanelMenu.Button {
     _setBudget(kind, cliArg, nextVal) {
         const sub = kind === 'token' ? 'set-token-budget' : 'set-cost-budget';
         const field = kind === 'token' ? 'daily_token_budget' : 'daily_cost_budget_usd';
+        const prevVal = this._data?.config?.[field] ?? null;
         if (this._data?.config)
             this._data.config[field] = nextVal;
         if (this.menu.isOpen)
             this._renderMenu();
         this._run(['config', sub, cliArg], (ok, _out, err) => {
             if (!ok) {
+                if (this._data?.config)
+                    this._data.config[field] = prevVal;
+                if (this.menu.isOpen)
+                    this._renderMenu();
                 Main.notify('Espial', `Couldn't update daily budget: ${(err || 'command failed').trim()}`);
             }
             this._usageCache.clear();
