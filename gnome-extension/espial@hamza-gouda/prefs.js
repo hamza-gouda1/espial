@@ -255,6 +255,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 value: settings.get_int('menu-max-height'),
             }),
         });
+        maxHeightRow.add_css_class('numeric');
         let heightSyncing = false;
         maxHeightRow.connect('notify::value', () => {
             if (heightSyncing)
@@ -429,6 +430,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                         const toggle = new Gtk.Switch({
                             active: !acc.hidden,
                             valign: Gtk.Align.CENTER,
+                            tooltip_text: 'Show or hide this account in the top bar, menu, alerts, and background polling',
                         });
                         let toggleReverting = false;
                         toggle.connect('notify::active', async () => {
@@ -649,21 +651,47 @@ export default class EspialPreferences extends ExtensionPreferences {
                 subtitle: 'Checking systemd user unit…',
                 use_markup: false,
             });
+            const daemonBadge = new Gtk.Label({
+                label: 'Checking',
+                valign: Gtk.Align.CENTER,
+                margin_end: 6,
+            });
+            daemonBadge.add_css_class('caption');
+            daemonBadge.add_css_class('dim-label');
             const restartBtn = new Gtk.Button({
                 label: 'Restart',
                 valign: Gtk.Align.CENTER,
                 sensitive: false,
             });
+            const setDaemonBadge = state => {
+                daemonBadge.remove_css_class('success');
+                daemonBadge.remove_css_class('warning');
+                daemonBadge.remove_css_class('dim-label');
+                restartBtn.remove_css_class('suggested-action');
+                if (state === 'active') {
+                    daemonBadge.label = 'Active';
+                    daemonBadge.add_css_class('success');
+                } else if (state === 'unavailable') {
+                    daemonBadge.label = 'Unavailable';
+                    daemonBadge.add_css_class('dim-label');
+                } else {
+                    daemonBadge.label = state.charAt(0).toUpperCase() + state.slice(1);
+                    daemonBadge.add_css_class('warning');
+                    restartBtn.add_css_class('suggested-action');
+                }
+            };
             const refreshDaemonState = async () => {
                 try {
                     const state = await querySystemdState(cancellable, procs);
                     daemonRow.subtitle = `Status: ${state}`;
+                    setDaemonBadge(state);
                     restartBtn.label = state === 'active' ? 'Restart' : 'Start';
                     restartBtn.sensitive = true;
                 } catch (e) {
                     if (isCancelled(e))
                         return;
                     daemonRow.subtitle = `Unavailable (${e.message})`;
+                    setDaemonBadge('unavailable');
                     restartBtn.sensitive = false;
                 }
             };
@@ -680,24 +708,27 @@ export default class EspialPreferences extends ExtensionPreferences {
                         await refreshDaemonState();
                 }
             });
+            daemonRow.add_suffix(daemonBadge);
             daemonRow.add_suffix(restartBtn);
             pollGroup.add(daemonRow);
             refreshDaemonState();
 
             const budgetGroup = new Adw.PreferencesGroup({
                 title: 'Daily Usage Budgets (Optional)',
-                description: 'Disabled by default. Track daily token burn or API-equivalent cost in the Usage view and optional notifications.',
+                description: 'Disabled by default. Enter e.g. 200M or 15.00 (empty or off to disable). Track daily burn in the Usage view and optional alerts.',
             });
             page.add(budgetGroup);
             renderedGroups.push(budgetGroup);
 
             const curTokBudget = data.config?.daily_token_budget ?? null;
             const tokBudgetRow = new Adw.EntryRow({
-                title: 'Daily token budget (e.g. 200M, 1.5B, or off)',
+                title: 'Daily token budget',
+                tooltip_text: 'Enter a positive number like 500K, 200M, 1.5B, or off to disable',
                 text: curTokBudget ? fmtTokensCompact(curTokBudget) : '',
                 show_apply_button: true,
                 use_markup: false,
             });
+            tokBudgetRow.add_css_class('numeric');
             tokBudgetRow.connect('apply', async () => {
                 const check = parseBudgetInput('token', tokBudgetRow.text);
                 if (!check.ok) {
@@ -721,11 +752,13 @@ export default class EspialPreferences extends ExtensionPreferences {
 
             const curCostBudget = data.config?.daily_cost_budget_usd ?? null;
             const costBudgetRow = new Adw.EntryRow({
-                title: 'Daily API-est. cost budget in USD (e.g. 15.00 or off)',
+                title: 'Daily API-est. cost budget (USD)',
+                tooltip_text: 'Enter an amount in USD like 15.00, or off to disable',
                 text: typeof curCostBudget === 'number' && Number.isFinite(curCostBudget) ? curCostBudget.toFixed(2) : '',
                 show_apply_button: true,
                 use_markup: false,
             });
+            costBudgetRow.add_css_class('numeric');
             costBudgetRow.connect('apply', async () => {
                 const check = parseBudgetInput('cost', costBudgetRow.text);
                 if (!check.ok) {
@@ -763,6 +796,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 label: 'Copy JSON',
                 valign: Gtk.Align.CENTER,
                 sensitive: false,
+                tooltip_text: 'Copy read-only MCP server JSON configuration to the clipboard',
             });
             let mcpConfigJson = '';
             copyBtn.connect('clicked', () => {

@@ -69,9 +69,9 @@ const INSTALL_DOCS_URL = 'https://github.com/hamza-gouda1/espial#installation';
 const CENTER = Clutter.ActorAlign.CENTER;
 const END = Clutter.ActorAlign.END;
 const START = Clutter.ActorAlign.START;
-const METER_W = 192;
-const TEXT_W = 428;
-const USAGE_INNER_W = 424;
+const METER_W = 198;
+const TEXT_W = 444;
+const USAGE_INNER_W = 444;
 const FACT_LABEL_W = 84;
 
 const VBOX_PROPS = GObject.Object.find_property.call(St.BoxLayout, 'orientation')
@@ -269,7 +269,8 @@ class QuotaIndicator extends PanelMenu.Button {
         // Adaptive dark/light theme detection
         this._ifaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
         this._ifaceSig = this._ifaceSettings.connect('changed::color-scheme', () => this._syncTheme());
-        this._menuStyleSig = this.menu.box.connect('style-changed', () => this._syncTheme());
+        this._themeCtx = St.ThemeContext.get_for_stage(global.stage);
+        this._themeCtxSig = this._themeCtx.connect('changed', () => this._syncTheme());
 
         this._settingsSig = this._settings.connect('changed', (_s, key) => {
             if (key === 'panel-position')
@@ -349,15 +350,26 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _syncTheme() {
         let dark = this._ifaceSettings.get_string('color-scheme') !== 'prefer-light';
-        try {
-            const node = this.menu.box.get_theme_node();
-            const bg = node.get_background_color();
-            if (bg.alpha > 20) {
-                const lum = (0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue) / 255;
-                dark = lum < 0.5;
+        const hostBox =
+            Main.panel.statusArea.quickSettings?.menu?.box ??
+            Main.panel.statusArea.dateMenu?.menu?.box ??
+            null;
+        if (hostBox) {
+            try {
+                const node = hostBox.get_theme_node();
+                let bg = node.get_background_color();
+                if (bg.alpha <= 20 && typeof node.get_background_gradient === 'function') {
+                    const [gradType, gradStart] = node.get_background_gradient();
+                    if (gradType !== St.GradientType.NONE && gradStart?.alpha > 20)
+                        bg = gradStart;
+                }
+                if (bg.alpha > 20) {
+                    const lum = (0.2126 * bg.red + 0.7152 * bg.green + 0.0722 * bg.blue) / 255;
+                    dark = lum < 0.5;
+                }
+            } catch {
+                // fallback to color-scheme (default dark Shell unless prefer-light)
             }
-        } catch {
-            // fallback to color-scheme (default dark Shell unless prefer-light)
         }
         const next = dark ? 'dark' : 'light';
         if (this._themeMode === next)
@@ -923,7 +935,7 @@ class QuotaIndicator extends PanelMenu.Button {
             else if (ov?.since && ov?.until)
                 meta = ov.since === ov.until ? fmtShortDate(ov.until, ov.until) : `${fmtShortDate(ov.since)} – ${fmtShortDate(ov.until)}`;
             if (meta)
-                head.add_child(label(meta, 'esp-tiny esp-subtle'));
+                head.add_child(label(meta, 'esp-tiny esp-subtle esp-tnum'));
         } else {
             head.add_child(new St.Icon({
                 gicon: this._espialIcon,
@@ -935,7 +947,7 @@ class QuotaIndicator extends PanelMenu.Button {
             const newest = Math.max(0, ...visible.map(a => (a.offline ? 0 : a.updated_at ?? 0)));
             const status = this._checking ? 'Checking…' : newest ? `Updated ${fmtAgo(now - newest)}` : '';
             if (status)
-                head.add_child(label(status, 'esp-tiny esp-subtle'));
+                head.add_child(label(status, 'esp-tiny esp-subtle esp-tnum'));
 
             const right = new St.BoxLayout({style_class: 'esp-head-right', y_align: CENTER});
             const refreshBtn = new St.Button({
@@ -1043,7 +1055,7 @@ class QuotaIndicator extends PanelMenu.Button {
         if (hiddenCount > 0) {
             const pill = new St.Button({
                 label: `${hiddenCount} hidden · Show`,
-                style_class: 'esp-small-btn esp-muted',
+                style_class: 'esp-small-btn esp-muted esp-tnum',
                 can_focus: true,
                 y_align: CENTER,
             });
@@ -1418,11 +1430,12 @@ class QuotaIndicator extends PanelMenu.Button {
 
         if (totalTok <= 0) {
             const noneCard = vbox({style_class: 'esp-usage-section'});
-            noneCard.add_child(label('No activity in this window', 'esp-small esp-muted'));
+            noneCard.add_child(label('No usage recorded in this window', 'esp-small esp-semi'));
+            noneCard.add_child(wrap('Local logs have no tokens for this period and filter.', 'esp-tiny esp-muted', USAGE_INNER_W));
+            body.add_child(noneCard);
             const chartDays = this._usagePeriod === 'today' ? (ov.recent_7d ?? []) : (ov.daily ?? []);
             if (chartDays.some(d => (d.total_tokens ?? 0) > 0))
                 body.add_child(this._buildDailyActivityCard(ov, chartDays));
-            body.add_child(noneCard);
             return;
         }
 
@@ -1441,18 +1454,28 @@ class QuotaIndicator extends PanelMenu.Button {
             style: `width: ${USAGE_INNER_W}px;`,
             x_align: START,
         });
+        const visibleSegs = [];
         segDefs.forEach((def, idx) => {
             const w = segWidths[idx].width;
-            if (w > 0) {
-                stackTrack.add_child(new St.Widget({
-                    style_class: `esp-stack-seg ${def.cls}`,
-                    style: `width: ${w}px;`,
-                }));
-            }
+            if (w > 0)
+                visibleSegs.push({def, w});
+        });
+        visibleSegs.forEach(({def, w}, pos) => {
+            let capCls = '';
+            if (visibleSegs.length === 1)
+                capCls = ' esp-stack-seg-only';
+            else if (pos === 0)
+                capCls = ' esp-stack-seg-first';
+            else if (pos === visibleSegs.length - 1)
+                capCls = ' esp-stack-seg-last';
+            stackTrack.add_child(new St.Widget({
+                style_class: `esp-stack-seg ${def.cls}${capCls}`,
+                style: `width: ${w}px;`,
+            }));
         });
         compCard.add_child(stackTrack);
 
-        const legW = Math.floor((USAGE_INNER_W - 14) / 2);
+        const legW = Math.floor((USAGE_INNER_W - 24) / 2);
         for (const pair of [[segDefs[0], segDefs[1]], [segDefs[2], segDefs[3]]]) {
             const lRow = new St.BoxLayout({style_class: 'esp-legend-row', x_align: START});
             for (const def of pair) {
@@ -1560,11 +1583,14 @@ class QuotaIndicator extends PanelMenu.Button {
                 mCard.add_child(toggleBtn);
             }
             if ((ov.unpriced_models ?? []).length > 0) {
-                mCard.add_child(wrap(
+                const noteBin = new St.Bin({style_class: 'esp-unpriced-note', x_expand: true, x_align: Clutter.ActorAlign.FILL});
+                noteBin.set_child(wrap(
                     'Internal models without public list prices are marked unpriced. Add optional overrides in ~/.config/espial/pricing.json.',
                     'esp-tiny esp-subtle',
-                    USAGE_INNER_W
+                    USAGE_INNER_W - 20,
+                    {x_align: START}
                 ));
+                mCard.add_child(noteBin);
             }
             body.add_child(mCard);
         }
@@ -1575,7 +1601,14 @@ class QuotaIndicator extends PanelMenu.Button {
         const title = this._usagePeriod === 'today' ? 'LAST 7 DAYS' : this._usagePeriod === 'month' ? '30-DAY ACTIVITY' : 'DAILY ACTIVITY';
         const head = new St.BoxLayout({y_align: CENTER});
         head.add_child(label(title, 'esp-caption esp-muted', {x_expand: true}));
-        head.add_child(label('Today / Peak highlighted', 'esp-tiny esp-subtle'));
+        const keyRow = new St.BoxLayout({style_class: 'esp-hist-legend', y_align: CENTER});
+        for (const [dotCls, text] of [['esp-bar-fill-today', 'Today'], ['esp-bar-fill-peak', 'Peak']]) {
+            const item = new St.BoxLayout({style_class: 'esp-hist-legend-item', y_align: CENTER});
+            item.add_child(new St.Widget({style_class: `esp-hist-legend-dot ${dotCls}`, y_align: CENTER}));
+            item.add_child(label(text, 'esp-tiny esp-subtle'));
+            keyRow.add_child(item);
+        }
+        head.add_child(keyRow);
         card.add_child(head);
 
         const maxDay = Math.max(1, ...days.map(d => d.total_tokens ?? 0));
@@ -1641,7 +1674,7 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _addDailyRows(card, rows, maxDay, todayYmd, peakDate) {
-        const barW = 176;
+        const barW = 194;
         for (const d of rows) {
             const val = d.total_tokens ?? 0;
             const isToday = d.key === todayYmd;
@@ -1659,11 +1692,17 @@ class QuotaIndicator extends PanelMenu.Button {
                 track.add_child(new St.Widget({style_class: `esp-bar-fill ${fillCls}`, style: `width: ${fw}px;`}));
             }
             row.add_child(track);
-            row.add_child(label(fmtTokens(val), 'esp-tiny esp-semi esp-tnum', {style: 'width: 56px; text-align: right;'}));
+            const rightCell = (text, cls, width) => {
+                const cell = new St.BoxLayout({style: `width: ${width}px;`, y_align: CENTER});
+                cell.add_child(new St.Widget({x_expand: true}));
+                cell.add_child(label(text, cls));
+                return cell;
+            };
+            row.add_child(rightCell(fmtTokens(val), 'esp-tiny esp-semi esp-tnum', 56));
             const hit = typeof d.cache_hit_pct === 'number' ? `${Math.round(d.cache_hit_pct)}%` : '—';
-            row.add_child(label(hit, 'esp-tiny esp-subtle esp-tnum', {style: 'width: 40px; text-align: right;'}));
+            row.add_child(rightCell(hit, 'esp-tiny esp-subtle esp-tnum', 38));
             const cost = fmtUsdEstimate(d.estimated_cost_usd) ?? (val > 0 ? 'unpriced' : '—');
-            row.add_child(label(cost, 'esp-tiny esp-muted esp-tnum', {style: 'width: 68px; text-align: right;'}));
+            row.add_child(rightCell(cost, 'esp-tiny esp-muted esp-tnum', 76));
             card.add_child(row);
         }
     }
@@ -1697,21 +1736,21 @@ class QuotaIndicator extends PanelMenu.Button {
                     sub = `${rec.offlineInfo.switchSummary} · other limits cached ${ageText ?? ''}`.trim();
                 else
                     sub = ageText ? `Estimated from last check ${ageText}` : 'Estimated from cached snapshot';
-                block.add_child(wrap(sub, 'esp-tiny esp-muted', TEXT_W - 24));
+                block.add_child(wrap(sub, 'esp-tiny esp-muted esp-tnum', TEXT_W - 24));
             }
 
             if (rec.urgency?.kind === 'depleting') {
                 const resetPart = rec.urgency.secsUntilReset > 0 ? ` (resets in ${fmtDur(rec.urgency.secsUntilReset)})` : '';
                 block.add_child(wrap(
                     `${rec.current.label}: ${rec.urgency.shortWindow} hits 0% ${fmtWhen(rec.urgency.emptyAt, now)}${resetPart}`,
-                    'esp-tiny esp-warn-text',
+                    'esp-tiny esp-warn-text esp-tnum',
                     TEXT_W - 24
                 ));
             } else if (rec.urgency?.kind === 'empty') {
                 const untilPart = rec.urgency.resetsAt ? ` until ${fmtClock(rec.urgency.resetsAt)}` : '';
                 block.add_child(wrap(
                     `${rec.current.label}: ${rec.urgency.shortWindow} empty${untilPart}`,
-                    'esp-tiny esp-low-text',
+                    'esp-tiny esp-low-text esp-tnum',
                     TEXT_W - 24
                 ));
             }
@@ -1738,7 +1777,7 @@ class QuotaIndicator extends PanelMenu.Button {
             if (r.expires_at) {
                 const delta = r.expires_at - now;
                 const soon = delta < 24 * 3600;
-                row.add_child(label(fmtIn(delta), soon ? 'esp-small esp-warn-text' : 'esp-small esp-muted'));
+                row.add_child(label(fmtIn(delta), soon ? 'esp-small esp-warn-text esp-tnum' : 'esp-small esp-muted esp-tnum'));
             }
             card.add_child(row);
             if (r.note || r.usable === false) {
@@ -1840,8 +1879,8 @@ class QuotaIndicator extends PanelMenu.Button {
         } else if (acc.windows?.length) {
             for (const w of acc.windows) {
                 const meter = vbox({
-                    style_class: 'esp-meter',
-                    style: `width: ${TEXT_W - 28}px;`,
+                    style_class: 'esp-meter esp-meter-single',
+                    style: 'width: 436px;',
                 });
                 const head = new St.BoxLayout({style_class: 'esp-meter-head', y_align: CENTER});
                 head.add_child(label(w.name.toUpperCase(), 'esp-tiny esp-muted'));
@@ -1849,15 +1888,15 @@ class QuotaIndicator extends PanelMenu.Button {
                 head.add_child(new St.Widget({x_expand: true}));
                 const rightText = w.detail || (hasBalance(acc) ? fmtBalance(acc.balance) : (w.resets_at ? fmtDur(w.resets_at - now) : ''));
                 if (rightText)
-                    head.add_child(label(rightText, 'esp-tiny esp-subtle'));
+                    head.add_child(label(rightText, 'esp-tiny esp-subtle esp-tnum'));
                 meter.add_child(head);
-                meter.add_child(progressBar(TEXT_W - 28, 6, w.left_pct, evenPace(w, now), this._settings.get_boolean('show-pace-ticks')));
+                meter.add_child(progressBar(414, 6, w.left_pct, evenPace(w, now), this._settings.get_boolean('show-pace-ticks')));
                 col.add_child(meter);
             }
         } else if (hasBalance(acc)) {
-            const balRow = new St.BoxLayout({style_class: 'esp-meter-head', y_align: CENTER});
+            const balRow = new St.BoxLayout({style_class: 'esp-meter-head esp-meter-single', y_align: CENTER});
             balRow.add_child(label('BALANCE', 'esp-tiny esp-muted'));
-            balRow.add_child(label(fmtBalance(acc.balance), `esp-num esp-${balanceLevel(acc)}-text`));
+            balRow.add_child(label(fmtBalance(acc.balance), `esp-num esp-${balanceLevel(acc)}-text esp-tnum`));
             col.add_child(balRow);
         }
 
@@ -1867,7 +1906,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 const resetPart = urgency.secsUntilReset > 0 ? ` · resets in ${fmtDur(urgency.secsUntilReset)}` : '';
                 col.add_child(wrap(
                     `${urgency.windowName} pace: hits 0% ${fmtWhen(urgency.emptyAt, now)}${resetPart}`,
-                    'esp-tiny esp-warn-text',
+                    'esp-tiny esp-warn-text esp-tnum',
                     TEXT_W - 52,
                     {style: 'padding-left: 22px;'}
                 ));
@@ -1944,7 +1983,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 else if (w.left_pct < 100)
                     rightText = '—';
 
-                head.add_child(label(rightText, 'esp-tiny esp-subtle'));
+                head.add_child(label(rightText, 'esp-tiny esp-subtle esp-tnum'));
                 meter.add_child(head);
                 meter.add_child(progressBar(METER_W, 6, w.left_pct, evenPace(w, now), showTicks));
             } else {
@@ -1965,7 +2004,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
         if (offlineInfo) {
             const note = new St.Bin({style_class: 'esp-offline-note', x_expand: true});
-            note.set_child(wrap(offlineInfo.drawerExplanation, 'esp-tiny esp-muted', TEXT_W - 84));
+            note.set_child(wrap(offlineInfo.drawerExplanation, 'esp-tiny esp-muted esp-tnum', 384));
             box.add_child(note);
         }
 
@@ -1982,20 +2021,20 @@ class QuotaIndicator extends PanelMenu.Button {
                 }
                 const row = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
                 const title = w.name === '5h' ? '5-HOUR' : 'WEEKLY';
-                row.add_child(label(title, 'esp-caption esp-subtle', {style: 'width: 62px;'}));
+                row.add_child(label(title, 'esp-caption esp-subtle', {style: 'width: 58px;'}));
 
                 let when = 'No reset time';
                 if (w.left_pct >= 100)
                     when = 'Full';
                 else if (w.resets_at && !(hasErr && w.resets_at <= now))
                     when = `Resets ${fmtClock(w.resets_at)}`;
-                row.add_child(label(when, 'esp-tiny esp-muted', {style: 'width: 96px;'}));
+                row.add_child(label(when, 'esp-tiny esp-muted esp-tnum', {style: 'width: 112px;'}));
 
                 const f = forecast(w, now);
                 if (w.detail)
-                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted', TEXT_W - 208, {x_expand: true}));
+                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted esp-tnum', 222, {x_expand: true}));
                 else if (f && !acc.offline && !hasErr)
-                    row.add_child(wrap(f.text, `esp-tiny ${f.cls}`, TEXT_W - 208, {x_expand: true}));
+                    row.add_child(wrap(f.text, `esp-tiny ${f.cls} esp-tnum`, 222, {x_expand: true}));
                 box.add_child(row);
             }
 
@@ -2003,20 +2042,20 @@ class QuotaIndicator extends PanelMenu.Button {
                 const row = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
                 row.add_child(label(w.name.toUpperCase(), 'esp-caption esp-subtle', {style: `width: ${FACT_LABEL_W}px;`}));
                 row.add_child(progressBar(78, 5, w.left_pct, null, false));
-                row.add_child(label(pct(w.left_pct), `esp-tiny esp-semi esp-${level(w.left_pct)}-text`));
+                row.add_child(label(pct(w.left_pct), `esp-tiny esp-semi esp-tnum esp-${level(w.left_pct)}-text`));
                 const info = [
                     w.detail,
                     w.resets_at && !(hasErr && w.resets_at <= now) ? fmtIn(w.resets_at - now) : null,
                 ].filter(Boolean).join(' · ');
                 if (info)
-                    row.add_child(wrap(info, 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 180, {x_expand: true}));
+                    row.add_child(wrap(info, 'esp-tiny esp-muted esp-tnum', TEXT_W - FACT_LABEL_W - 180, {x_expand: true}));
                 box.add_child(row);
             }
 
             if (hasBalance(acc)) {
                 const balRow = new St.BoxLayout({style_class: 'esp-fact', y_align: CENTER});
                 balRow.add_child(label('BALANCE', 'esp-caption esp-accent-text', {style: `width: ${FACT_LABEL_W}px;`}));
-                balRow.add_child(label(fmtBalance(acc.balance), `esp-tiny esp-semi esp-${balanceLevel(acc)}-text`));
+                balRow.add_child(label(fmtBalance(acc.balance), `esp-tiny esp-semi esp-tnum esp-${balanceLevel(acc)}-text`));
                 box.add_child(balRow);
             }
 
@@ -2032,12 +2071,12 @@ class QuotaIndicator extends PanelMenu.Button {
                     bits.push(`expires ${fmtClock(p.expires_at)}`);
                 if (p.usable === false)
                     bits.push('not usable yet');
-                row.add_child(wrap(bits.join(' · '), 'esp-tiny esp-muted', TEXT_W - FACT_LABEL_W - 70, {x_expand: true}));
+                row.add_child(wrap(bits.join(' · '), 'esp-tiny esp-muted esp-tnum', TEXT_W - FACT_LABEL_W - 70, {x_expand: true}));
                 box.add_child(row);
                 if (p.note) {
                     const noteRow = new St.BoxLayout({style_class: 'esp-fact'});
                     noteRow.add_child(new St.Widget({style: `width: ${FACT_LABEL_W}px;`}));
-                    noteRow.add_child(wrap(p.note, 'esp-tiny esp-subtle', TEXT_W - FACT_LABEL_W - 70));
+                    noteRow.add_child(wrap(p.note, 'esp-tiny esp-subtle esp-tnum', TEXT_W - FACT_LABEL_W - 70));
                     box.add_child(noteRow);
                 }
             }
@@ -2049,7 +2088,7 @@ class QuotaIndicator extends PanelMenu.Button {
             ? (acc.offline ? `checked ${fmtAgo(now - acc.updated_at)}` : `updated ${fmtAgo(now - acc.updated_at)}`)
             : null;
         const meta = [acc.plan, source, fresh].filter(Boolean).join(' · ');
-        foot.add_child(label(meta, 'esp-tiny esp-subtle', {x_expand: true}));
+        foot.add_child(label(meta, 'esp-tiny esp-subtle esp-tnum', {x_expand: true}));
 
         const hideContent = new St.BoxLayout({style_class: 'esp-btn-inner', y_align: CENTER});
         hideContent.add_child(new St.Icon({icon_name: 'view-conceal-symbolic', icon_size: 12, y_align: CENTER}));
@@ -2173,7 +2212,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
         budgetCard.add_child(label(
             curTokBudget ? `Token limit (current: ${fmtTokens(curTokBudget)})` : 'Token limit (off)',
-            'esp-tiny esp-subtle'
+            'esp-tiny esp-subtle esp-tnum'
         ));
         const tokSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
         for (const [val, text] of [[null, 'Off'], [100_000_000, '100M'], [250_000_000, '250M'], [500_000_000, '500M']]) {
@@ -2192,7 +2231,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
         budgetCard.add_child(label(
             curCostBudget ? `API est. cost limit (current: $${curCostBudget.toFixed(2)})` : 'API est. cost limit (off)',
-            'esp-tiny esp-subtle',
+            'esp-tiny esp-subtle esp-tnum',
             {style: 'padding-top: 2px;'}
         ));
         const costSeg = new St.BoxLayout({style_class: 'esp-seg-group'});
@@ -2300,10 +2339,11 @@ class QuotaIndicator extends PanelMenu.Button {
             this._ifaceSettings.disconnect(this._ifaceSig);
             this._ifaceSig = 0;
         }
-        if (this._menuStyleSig) {
-            this.menu.box.disconnect(this._menuStyleSig);
-            this._menuStyleSig = 0;
+        if (this._themeCtxSig) {
+            this._themeCtx?.disconnect(this._themeCtxSig);
+            this._themeCtxSig = 0;
         }
+        this._themeCtx = null;
         if (this._settingsSig) {
             this._settings.disconnect(this._settingsSig);
             this._settingsSig = 0;
