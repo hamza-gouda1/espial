@@ -22,6 +22,13 @@ scheme="${ESPIAL_TEST_SCHEME:-prefer-dark}"
 ut="user-theme@gnome-shell-extensions.gcampax.github.com"
 if [ -n "$theme" ] && [ -d "$HOME/.local/share/gnome-shell/extensions/$ut" ]; then
     cp -r "$HOME/.local/share/gnome-shell/extensions/$ut" "$data/gnome-shell/extensions/"
+    if [ -d "$HOME/.local/share/glib-2.0/schemas" ]; then
+        mkdir -p "$data/glib-2.0/schemas"
+        cp -r "$HOME/.local/share/glib-2.0/schemas/." "$data/glib-2.0/schemas/"
+    fi
+    if [ -d "$HOME/.local/share/themes" ]; then
+        ln -s "$HOME/.local/share/themes" "$data/themes" 2>/dev/null || true
+    fi
     exts="['espial@hamza-gouda', 'espial-test@local', '$ut']"
 else
     exts="['espial@hamza-gouda', 'espial-test@local']"
@@ -45,8 +52,16 @@ timeout -k 5 35 gnome-shell --headless --virtual-monitor 1400x900 --wayland --no
 '
 timeout -k 5 90 dbus-run-session -- env PATH="$path" DCONF_PROFILE="$out/profile" XDG_DATA_HOME="$data" \
     ESPIAL_TEST_OUT="$out" ESPIAL_TEST_EXPAND="$expand" ESPIAL_TEST_SETTINGS="${ESPIAL_TEST_SETTINGS:-}" ESPIAL_TEST_USAGE="${ESPIAL_TEST_USAGE:-}" ESPIAL_TEST_EXTS="$exts" ESPIAL_TEST_THEME="$theme" ESPIAL_TEST_SCHEME="$scheme" bash -c "$inner" > "$out/outer.log" 2>&1
-grep -E "ESPIAL-TEST|JS ERROR|JS WARNING" "$out/shell.log" | cut -c1-600
+grep -E "ESPIAL-TEST|JS ERROR|JS WARNING|St-WARNING|loading user theme" "$out/shell.log" | cut -c1-600
 if grep -qE "JS ERROR|JS WARNING|ESPIAL-TEST ERROR" "$out/shell.log"; then
+    exit 1
+fi
+if grep -E "St-WARNING|Failed to parse" "$out/shell.log" | grep -qiE "espial|stylesheet\.css|css"; then
+    echo "ESPIAL-TEST ERROR: St CSS warning detected in shell.log" >&2
+    exit 1
+fi
+if [ -n "$theme" ] && ! grep -q "loading user theme:" "$out/shell.log"; then
+    echo "ESPIAL-TEST ERROR: requested theme '$theme' was not loaded" >&2
     exit 1
 fi
 if ! grep -q "ESPIAL-TEST menu-open: true" "$out/shell.log" || ! grep -q "ESPIAL-TEST done" "$out/shell.log"; then
