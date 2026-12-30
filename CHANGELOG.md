@@ -2,6 +2,21 @@
 
 All notable changes to **Espial** are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Local Token Usage Analytics (`src/usage.rs`, `src/pricing.rs`, `espial report --overview`)**: Reads local agent logs (read-only narrow structs, `<dev>:<ino>` dedup, zero prompt/email/credential caching) with UTC daily buckets, period deltas, signed net cache savings, per-provider/model breakdowns, honest API-equivalent list-price disclaimers, and unpriced-model tracking.
+- **Opt-In Daily Budgets (`src/config.rs`, CLI & GNOME Preferences)**: Added optional `daily_token_budget` and `daily_cost_budget_usd` fields in `config.json` (backward-compatible with existing configs and `state.json`).
+- **GNOME `Usage` Analytics View & Top-Bar Readout (`extension.js`, `logic.js`, `prefs.js`, `stylesheet.css`)**: Added an interactive `Usage` popover view (`Today`, `7d`, `30d` histogram, provider/model filters, daily budget progress), opt-in top-bar token readout, and refreshed dark/light/settings/Usage screenshots.
+- **MCP `get_usage_report` Parity (`src/mcp.rs`)**: Added cache-only read-only `get_usage_report` tool with strict JSON Schema allowlisting (`additionalProperties: false`), date/enum/limit validation, and full ANSI/bidi/zero-width/secret/PII sanitization.
+
+### Changed
+- **Warm Analog Taste v2.1 Tokens & Offline Switch UX (`extension.js`, `logic.js`, `display.rs`, `stylesheet.css`)**: Clarified offline and refilled `RECOMMENDED SWITCH` wording and active-account urgency indicators across CLI and GNOME, and updated dark/light tokens with WCAG 1.4.11 contrast guards.
+
+### Fixed
+- **Light-Mode Bar Fill Contrast (`stylesheet.css`, `tests/test_logic.mjs`)**: Raised `.esp-light .esp-bar-fill` alpha from `0.48` to `0.52` (`3.27:1` vs. track interior, `4.08:1` vs. card) and added an automated CSS contrast guard.
+- **Scan Counter & Concurrent Rescan Guard (`extension.js`)**: Hardened `_usageScanCount` against overlapping rescans and ensured clean teardown in `destroy()`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
