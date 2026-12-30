@@ -31,9 +31,11 @@ Claude Main                 pro     ████████ 100%   ░░░░
 1 account hidden (run 'espial --all' to show, or 'espial show <id>')
 ```
 
-| Dark Theme | Expanded Details | Quick Settings | Light Theme |
-|---|---|---|---|
-| ![Espial dark menu](screenshots/espial-dark.png) | ![Espial dark expanded](screenshots/espial-dark-expanded.png) | ![Espial quick settings](screenshots/espial-dark-settings.png) | ![Espial light menu](screenshots/espial-light.png) |
+| Dark Theme | Expanded Details | Usage Analytics (Dark) |
+|---|---|---|
+| ![Espial dark menu](screenshots/espial-dark.png) | ![Espial dark expanded](screenshots/espial-dark-expanded.png) | ![Espial usage analytics dark](screenshots/espial-usage-dark.png) |
+| Light Theme | Quick Settings | Usage Analytics (Light) |
+| ![Espial light menu](screenshots/espial-light.png) | ![Espial quick settings](screenshots/espial-dark-settings.png) | ![Espial usage analytics light](screenshots/espial-usage-light.png) |
 
 ## How it works
 
