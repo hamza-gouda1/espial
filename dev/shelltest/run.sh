@@ -56,7 +56,7 @@ grep -E "ESPIAL-TEST|JS ERROR|JS WARNING|St-WARNING|loading user theme" "$out/sh
 if grep -qE "JS ERROR|JS WARNING|ESPIAL-TEST ERROR" "$out/shell.log"; then
     exit 1
 fi
-if grep -E "St-WARNING|Failed to parse" "$out/shell.log" | grep -qiE "espial|stylesheet\.css|css"; then
+if grep -qE "St-WARNING|Failed to parse" "$out/shell.log"; then
     echo "ESPIAL-TEST ERROR: St CSS warning detected in shell.log" >&2
     exit 1
 fi

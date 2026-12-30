@@ -231,7 +231,7 @@ class QuotaIndicator extends PanelMenu.Button {
         this._usageProvider = null; // null | 'antigravity' | 'claude' | 'codex'
         this._usageCache = new Map();
         this._usageLoading = false;
-        this._usageScanning = false;
+        this._usageScanCount = 0;
         this._usageError = null;
         this._usageReqId = 0;
         this._pendingUsageMonitorReload = false;
@@ -402,7 +402,7 @@ class QuotaIndicator extends PanelMenu.Button {
                     const name = f?.get_basename() ?? '';
                     if (name !== 'config.json' && name !== 'state.json' && name !== 'usage-cache.json')
                         return;
-                    if (name === 'usage-cache.json' && !this._usageScanning)
+                    if (name === 'usage-cache.json' && this._usageScanCount === 0)
                         this._pendingUsageMonitorReload = true;
                     this._scheduleMonitorRefresh();
                 });
@@ -420,7 +420,7 @@ class QuotaIndicator extends PanelMenu.Button {
             this._monitorDebounceId = 0;
             if (this._pendingUsageMonitorReload) {
                 this._pendingUsageMonitorReload = false;
-                if (!this._usageScanning) {
+                if (this._usageScanCount === 0) {
                     this._usageCache.clear();
                     if (this.menu.isOpen && this._view === 'usage')
                         this._loadUsageOverview(false);
@@ -1222,7 +1222,8 @@ class QuotaIndicator extends PanelMenu.Button {
         }
         const reqId = ++this._usageReqId;
         this._usageLoading = true;
-        this._usageScanning = Boolean(forceScan);
+        if (forceScan)
+            this._usageScanCount++;
         this._usageError = null;
         if (this.menu.isOpen && this._view === 'usage')
             this._renderMenu();
@@ -1234,10 +1235,11 @@ class QuotaIndicator extends PanelMenu.Button {
             args.push('--provider', this._usageProvider);
 
         this._run(args, (ok, out, err) => {
+            if (forceScan)
+                this._usageScanCount = Math.max(0, this._usageScanCount - 1);
             if (reqId !== this._usageReqId)
                 return;
             this._usageLoading = false;
-            this._usageScanning = false;
             try {
                 if (!ok)
                     throw new Error(err?.trim() || 'command failed');
@@ -2032,9 +2034,9 @@ class QuotaIndicator extends PanelMenu.Button {
 
                 const f = forecast(w, now);
                 if (w.detail)
-                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted esp-tnum', 222, {x_expand: true}));
+                    row.add_child(wrap(w.detail, 'esp-tiny esp-muted esp-tnum', 218, {x_expand: true}));
                 else if (f && !acc.offline && !hasErr)
-                    row.add_child(wrap(f.text, `esp-tiny ${f.cls} esp-tnum`, 222, {x_expand: true}));
+                    row.add_child(wrap(f.text, `esp-tiny ${f.cls} esp-tnum`, 218, {x_expand: true}));
                 box.add_child(row);
             }
 
