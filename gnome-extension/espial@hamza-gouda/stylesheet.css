@@ -958,7 +958,7 @@
 .esp-light .esp-seg-cache-write { background-color: #3B6978; }
 .esp-light .esp-seg-output { background-color: #7A1F2B; }
 
-.esp-light .esp-bar-fill { background-color: rgba(26, 21, 19, 0.48); }
+.esp-light .esp-bar-fill { background-color: rgba(26, 21, 19, 0.52); }
 .esp-light .esp-bar-fill-today { background-color: #7A1F2B; }
 .esp-light .esp-bar-fill-peak { background-color: #73531D; }
 .esp-light .esp-bar-fill-provider { background-color: #73531D; }

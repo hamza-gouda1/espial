@@ -572,4 +572,28 @@ assert.deepEqual(parseBudgetInput('cost', 'off'), {ok: true, value: 'off'});
 assert.equal(parseBudgetInput('cost', '0.001').ok, false);
 assert.equal(parseBudgetInput('cost', 'abc').ok, false);
 
+// WCAG 1.4.11 non-text contrast guard: light-mode bar fill vs. adjacent unfilled track.
+{
+    const fs = await import('node:fs');
+    const css = fs.readFileSync(new URL('../gnome-extension/espial@hamza-gouda/stylesheet.css', import.meta.url), 'utf8');
+    const trackMatch = css.match(/\.esp-light \.esp-bar-track[\s\S]*?background-color:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)/);
+    const fillMatch = css.match(/\.esp-light \.esp-bar-fill\s*\{\s*background-color:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)/);
+    assert.ok(trackMatch && fillMatch, 'expected light bar track and fill rules');
+    const blend = (fg, bg, a) => fg.map((v, i) => a * v + (1 - a) * bg[i]);
+    const lin = (v) => {
+        const c = v / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    const contrast = (c1, c2) => {
+        const [hi, lo] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+        return (hi + 0.05) / (lo + 0.05);
+    };
+    const card = [0xef, 0xe9, 0xdf];
+    const track = blend([+trackMatch[1], +trackMatch[2], +trackMatch[3]], card, +trackMatch[4]);
+    const fill = blend([+fillMatch[1], +fillMatch[2], +fillMatch[3]], track, +fillMatch[4]);
+    const ratio = contrast(fill, track);
+    assert.ok(ratio >= 3.0, `light bar fill vs track contrast ${ratio.toFixed(2)}:1 < 3.0:1`);
+}
+
 console.log('All Espial extension logic tests passed.');
