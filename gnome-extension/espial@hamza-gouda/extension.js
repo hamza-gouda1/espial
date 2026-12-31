@@ -1152,9 +1152,9 @@ class QuotaIndicator extends PanelMenu.Button {
             return;
         const inner = vbox({style_class: 'esp-usage-card-inner', x_expand: true});
         const row = new St.BoxLayout({style_class: 'esp-usage-card-row', y_align: CENTER, x_expand: true});
-        row.add_child(label(card.left, 'esp-tiny esp-semi', {x_expand: true}));
+        row.add_child(label(card.left, 'esp-tiny esp-semi esp-tnum', {x_expand: true}));
         if (card.right)
-            row.add_child(label(card.right, 'esp-tiny esp-subtle'));
+            row.add_child(label(card.right, 'esp-tiny esp-subtle esp-tnum'));
         row.add_child(new St.Icon({
             icon_name: 'go-next-symbolic',
             icon_size: 13,
@@ -1450,7 +1450,10 @@ class QuotaIndicator extends PanelMenu.Button {
             {id: 'cache_write', label: 'Cache write', value: tot.cache_write_tokens ?? 0, cls: 'esp-seg-cache-write'},
             {id: 'output', label: 'Output', value: tot.output_tokens ?? 0, cls: 'esp-seg-output'},
         ];
-        const segWidths = stackedSegmentWidths(segDefs, USAGE_INNER_W, 5);
+        const activeSegCount = segDefs.filter(d => (d.value ?? 0) > 0).length;
+        const segGap = 2;
+        const segAvailW = Math.max(0, USAGE_INNER_W - Math.max(0, activeSegCount - 1) * segGap);
+        const segWidths = stackedSegmentWidths(segDefs, segAvailW, 5);
         const stackTrack = new St.BoxLayout({
             style_class: 'esp-stack-track esp-stack-row',
             style: `width: ${USAGE_INNER_W}px;`,
@@ -1498,7 +1501,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 ? `${fmtTokens(sav.cache_read_tokens)} from prompt cache · ${savedUsd} est. saved (priced models)`
                 : `${fmtTokens(sav.cache_read_tokens)} served from prompt cache instead of fresh input`;
             const well = new St.Bin({style_class: 'esp-savings-well', x_expand: true, x_align: Clutter.ActorAlign.FILL});
-            well.set_child(wrap(savText, 'esp-tiny esp-ok-text esp-tnum', USAGE_INNER_W - 22, {x_align: START}));
+            well.set_child(wrap(savText, 'esp-tiny esp-teal-text esp-tnum', USAGE_INNER_W - 22, {x_align: START}));
             compCard.add_child(well);
         }
         body.add_child(compCard);
@@ -1574,7 +1577,7 @@ class QuotaIndicator extends PanelMenu.Button {
             if (ov.models.length > 6) {
                 const toggleBtn = new St.Button({
                     label: this._usageShowAllModels ? 'Show fewer' : `Show all ${ov.models.length} models`,
-                    style_class: 'esp-small-btn esp-muted',
+                    style_class: 'esp-small-btn esp-muted esp-tnum',
                     x_align: START,
                     can_focus: true,
                 });
@@ -1659,7 +1662,7 @@ class QuotaIndicator extends PanelMenu.Button {
             if (activeDays.length > 6) {
                 const moreBtn = new St.Button({
                     label: this._usageShowAllDays ? 'Show fewer days' : `Show all ${activeDays.length} active days`,
-                    style_class: 'esp-small-btn esp-muted',
+                    style_class: 'esp-small-btn esp-muted esp-tnum',
                     x_align: START,
                     can_focus: true,
                 });

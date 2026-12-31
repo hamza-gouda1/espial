@@ -32,6 +32,62 @@ const INTERVALS = [
 
 const REPO_INSTALL_URL = 'https://github.com/hamza-gouda1/espial#installation';
 
+const PREFS_FOCUS_CSS = `
+.espial-prefs scrolledwindow:focus,
+.espial-prefs scrolledwindow:focus-visible,
+.espial-prefs list:focus,
+.espial-prefs list:focus-visible {
+  outline: none;
+}
+
+.espial-prefs button:focus:focus-visible,
+.espial-prefs row:focus:focus-visible,
+.espial-prefs switch:focus:focus-visible,
+.espial-prefs checkbutton:focus:focus-visible,
+.espial-prefs link:focus:focus-visible,
+.espial-prefs menubutton > button:focus:focus-visible,
+.espial-prefs dropdown > button:focus:focus-visible,
+.espial-prefs entry:focus-within:focus-visible,
+.espial-prefs spinbutton:focus-within:focus-visible {
+  outline: 2px solid @accent_color;
+  outline-offset: -2px;
+}
+
+.espial-prefs scale:focus:focus-visible > trough {
+  outline: 2px solid @accent_color;
+  outline-offset: 2px;
+}
+`;
+
+function installFocusCss(window, disposables) {
+    window.add_css_class('espial-prefs');
+    const display = window.get_display?.() ?? Gdk.Display.get_default();
+    if (!display)
+        return;
+    const provider = new Gtk.CssProvider();
+    if (typeof provider.load_from_string === 'function')
+        provider.load_from_string(PREFS_FOCUS_CSS);
+    else
+        provider.load_from_data(PREFS_FOCUS_CSS, -1);
+    Gtk.StyleContext.add_provider_for_display(
+        display,
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    );
+    disposables.push(() => {
+        Gtk.StyleContext.remove_provider_for_display(display, provider);
+    });
+}
+
+function hardenFocusContainers(root) {
+    if (!root)
+        return;
+    if (root instanceof Gtk.ScrolledWindow || root instanceof Gtk.ListBox)
+        root.set_focusable(false);
+    for (let child = root.get_first_child?.(); child; child = child.get_next_sibling?.())
+        hardenFocusContainers(child);
+}
+
 function findBin() {
     return GLib.find_program_in_path('espial') ??
         GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'espial']);
@@ -117,6 +173,7 @@ export default class EspialPreferences extends ExtensionPreferences {
         const procs = new Set();
         const disposables = [];
         window.set_default_size(620, 680);
+        installFocusCss(window, disposables);
         window.connect('close-request', () => {
             cancellable.cancel();
             for (const proc of procs) {
@@ -151,7 +208,9 @@ export default class EspialPreferences extends ExtensionPreferences {
         window.add(appearancePage);
 
         this._buildAppearancePage(appearancePage, settings, disposables);
+        hardenFocusContainers(appearancePage);
         this._buildAccountsPage(accountsPage, window, bin, cancellable, procs);
+        hardenFocusContainers(accountsPage);
     }
 
     _buildAppearancePage(page, settings, disposables) {
@@ -192,6 +251,7 @@ export default class EspialPreferences extends ExtensionPreferences {
             use_markup: false,
             model: Gtk.StringList.new(PANEL_STYLES.map(s => s.label)),
         });
+        styleRow.add_css_class('numeric');
         const syncStyle = () => Math.max(0, PANEL_STYLES.findIndex(s => s.id === settings.get_string('panel-style')));
         styleRow.selected = syncStyle();
         let styleSyncing = false;
@@ -360,6 +420,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 const retryBtn = new Gtk.Button({
                     label: 'Retry',
                     valign: Gtk.Align.CENTER,
+                    focus_on_click: false,
                 });
                 retryBtn.connect('clicked', () => {
                     loadAndRender();
@@ -367,15 +428,16 @@ export default class EspialPreferences extends ExtensionPreferences {
                 retryRow.add_suffix(retryBtn);
                 errGroup.add(retryRow);
 
+                const openBtn = new Gtk.Button({
+                    label: 'Open Guide',
+                    valign: Gtk.Align.CENTER,
+                    focus_on_click: false,
+                });
                 const guideRow = new Adw.ActionRow({
                     title: 'Installation guide',
                     subtitle: 'Build and install the espial CLI & systemd service',
                     use_markup: false,
-                    activatable: true,
-                });
-                const openBtn = new Gtk.Button({
-                    label: 'Open Guide',
-                    valign: Gtk.Align.CENTER,
+                    activatable_widget: openBtn,
                 });
                 const openGuide = () => {
                     try {
@@ -385,11 +447,11 @@ export default class EspialPreferences extends ExtensionPreferences {
                     }
                 };
                 openBtn.connect('clicked', openGuide);
-                guideRow.connect('activated', openGuide);
                 guideRow.add_suffix(openBtn);
                 errGroup.add(guideRow);
                 page.add(errGroup);
                 renderedGroups.push(errGroup);
+                hardenFocusContainers(page);
                 return;
             }
 
@@ -430,6 +492,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                         const toggle = new Gtk.Switch({
                             active: !acc.hidden,
                             valign: Gtk.Align.CENTER,
+                            focus_on_click: false,
                             tooltip_text: 'Show or hide this account in the top bar, menu, alerts, and background polling',
                         });
                         let toggleReverting = false;
@@ -500,6 +563,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                         const removeBtn = new Gtk.Button({
                             label: 'Remove',
                             valign: Gtk.Align.CENTER,
+                            focus_on_click: false,
                         });
                         removeBtn.add_css_class('destructive-action');
                         removeBtn.connect('clicked', () => {
@@ -617,6 +681,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 selected: curIdx,
                 use_markup: false,
             });
+            intervalRow.add_css_class('numeric');
             intervalRow.connect('notify::selected', async () => {
                 if (intervalReverting)
                     return;
@@ -662,6 +727,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 label: 'Restart',
                 valign: Gtk.Align.CENTER,
                 sensitive: false,
+                focus_on_click: false,
             });
             const setDaemonBadge = state => {
                 daemonBadge.remove_css_class('success');
@@ -796,6 +862,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                 label: 'Copy JSON',
                 valign: Gtk.Align.CENTER,
                 sensitive: false,
+                focus_on_click: false,
                 tooltip_text: 'Copy read-only MCP server JSON configuration to the clipboard',
             });
             let mcpConfigJson = '';
@@ -828,6 +895,7 @@ export default class EspialPreferences extends ExtensionPreferences {
                     if (!isCancelled(e))
                         mcpRow.subtitle = `Unavailable (${e.message})`;
                 });
+            hardenFocusContainers(page);
         };
 
         await loadAndRender();

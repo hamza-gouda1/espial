@@ -596,4 +596,138 @@ assert.equal(parseBudgetInput('cost', 'abc').ok, false);
     assert.ok(ratio >= 3.0, `light bar fill vs track contrast ${ratio.toFixed(2)}:1 < 3.0:1`);
 }
 
+// GTK4 & St focus hygiene guard: no bare *:focus-visible or row:focus-visible.
+{
+    const fs = await import('node:fs');
+    const css = fs.readFileSync(new URL('../gnome-extension/espial@hamza-gouda/stylesheet.css', import.meta.url), 'utf8');
+    const prefs = fs.readFileSync(new URL('../gnome-extension/espial@hamza-gouda/prefs.js', import.meta.url), 'utf8');
+
+    assert.doesNotMatch(css, /\*:focus-visible/, 'stylesheet.css must not use bare *:focus-visible');
+    assert.doesNotMatch(css, /(?:^|[\s,])row:focus-visible/, 'stylesheet.css must not use bare row:focus-visible');
+    assert.doesNotMatch(prefs, /\*:focus-visible/, 'prefs.js must not use bare *:focus-visible');
+    assert.doesNotMatch(prefs, /set_focus_visible\s*\(\s*false\s*\)/, 'prefs.js must never call set_focus_visible(false)');
+
+    const focusBlock = prefs.match(/const PREFS_FOCUS_CSS = `([\s\S]*?)`;/);
+    assert.ok(focusBlock, 'prefs.js must define PREFS_FOCUS_CSS');
+    for (const rule of focusBlock[1].matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+        const decl = rule[2];
+        const selectors = rule[1].split(',').map(s => s.trim()).filter(Boolean);
+        for (const sel of selectors) {
+            if (!sel.includes(':focus-visible'))
+                continue;
+            const isContainerReset = /\b(?:scrolledwindow|list):focus-visible$/.test(sel) && /outline:\s*none/.test(decl);
+            const isPairedLeaf = sel.includes(':focus:focus-visible') || sel.includes(':focus-within:focus-visible');
+            assert.ok(isContainerReset || isPairedLeaf, `unsafe :focus-visible selector in prefs.js: ${sel}`);
+        }
+    }
+    assert.match(prefs, /outline-offset:\s*-2px;/, 'prefs.js focus ring must use inset outline-offset: -2px');
+    assert.match(prefs, /Gtk\.StyleContext\.add_provider_for_display/, 'prefs.js must register its CSS provider');
+    assert.match(prefs, /Gtk\.StyleContext\.remove_provider_for_display/, 'prefs.js must remove its CSS provider on close');
+    assert.match(prefs, /instanceof Gtk\.ScrolledWindow\s*\|\|\s*root instanceof Gtk\.ListBox/, 'prefs.js must check ScrolledWindow and ListBox');
+    assert.match(prefs, /set_focusable\s*\(\s*false\s*\)/, 'prefs.js must call set_focusable(false) on structural containers');
+}
+
+// Usage CVD-safe palette, text contrast, and tabular numerals guard.
+{
+    const fs = await import('node:fs');
+    const css = fs.readFileSync(new URL('../gnome-extension/espial@hamza-gouda/stylesheet.css', import.meta.url), 'utf8');
+    const hexRgb = h => {
+        const s = h.replace('#', '');
+        return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+    };
+    const blend = (fg, bg, a) => fg.map((v, i) => a * v + (1 - a) * bg[i]);
+    const srgbLin = v => {
+        const c = v / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    const linSrgb = c => {
+        const x = Math.max(0, Math.min(1, c));
+        return (x <= 0.0031308 ? 12.92 * x : 1.055 * (x ** (1 / 2.4)) - 0.055) * 255;
+    };
+    const lum = ([r, g, b]) => 0.2126 * srgbLin(r) + 0.7152 * srgbLin(g) + 0.0722 * srgbLin(b);
+    const contrast = (c1, c2) => {
+        const [hi, lo] = [lum(c1), lum(c2)].sort((a, b) => b - a);
+        return (hi + 0.05) / (lo + 0.05);
+    };
+    const MACHADO = {
+        deutan: [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
+        protan: [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+        tritan: [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]],
+    };
+    const simCvd = (rgb, kind) => {
+        const lin = rgb.map(srgbLin);
+        const m = MACHADO[kind];
+        return m.map(row => linSrgb(row[0] * lin[0] + row[1] * lin[1] + row[2] * lin[2]));
+    };
+    const toOklab = rgb => {
+        const [r, g, b] = rgb.map(srgbLin);
+        const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+        const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+        const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+        return [
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ];
+    };
+    const oklabDelta = (c1, c2) => {
+        const a = toOklab(c1);
+        const b = toOklab(c2);
+        return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 100;
+    };
+    const getHex = (mode, cls) => {
+        const re = new RegExp(`\\.esp-${mode} \\.${cls}\\s*\\{\\s*(?:background-)?color:\\s*(#[0-9A-Fa-f]{6});\\s*\\}`);
+        const m = css.match(re);
+        assert.ok(m, `missing .esp-${mode} .${cls} hex color rule`);
+        return hexRgb(m[1]);
+    };
+    const getRgba = (mode, cls) => {
+        const re = new RegExp(`\\.esp-${mode} \\.${cls}[^{]*\\{[^}]*background-color:\\s*rgba\\((\\d+),\\s*(\\d+),\\s*(\\d+),\\s*([\\d.]+)\\)`);
+        const m = css.match(re);
+        assert.ok(m, `missing .esp-${mode} .${cls} rgba background rule`);
+        return {rgb: [+m[1], +m[2], +m[3]], alpha: +m[4]};
+    };
+
+    const segNames = ['esp-seg-cache-read', 'esp-seg-input', 'esp-seg-cache-write', 'esp-seg-output'];
+    const configs = [
+        {mode: 'dark', card: hexRgb('#1C1615'), surf2: hexRgb('#151110'), minSubtleCard: 5.8, minSubtleSurf2: 5.8},
+        {mode: 'light', card: hexRgb('#EFE9DF'), surf2: hexRgb('#E6DDD0'), minSubtleCard: 5.6, minSubtleSurf2: 4.5},
+    ];
+    for (const cfg of configs) {
+        const trackSpec = getRgba(cfg.mode, 'esp-stack-track');
+        const track = blend(trackSpec.rgb, cfg.card, trackSpec.alpha);
+        const segColors = segNames.map(name => ({name, rgb: getHex(cfg.mode, name)}));
+        for (const s of segColors) {
+            const crCard = contrast(s.rgb, cfg.card);
+            const crTrack = contrast(s.rgb, track);
+            assert.ok(crCard >= 3.0, `${cfg.mode} ${s.name} vs card ${crCard.toFixed(2)}:1 < 3.0:1`);
+            assert.ok(crTrack >= 3.0, `${cfg.mode} ${s.name} vs track ${crTrack.toFixed(2)}:1 < 3.0:1`);
+        }
+        for (const kind of ['deutan', 'protan', 'tritan']) {
+            for (let i = 0; i < segColors.length; i++) {
+                for (let j = i + 1; j < segColors.length; j++) {
+                    const dE = oklabDelta(simCvd(segColors[i].rgb, kind), simCvd(segColors[j].rgb, kind));
+                    assert.ok(
+                        dE >= 6.0,
+                        `${cfg.mode} ${kind} ${segColors[i].name} vs ${segColors[j].name} dE=${dE.toFixed(1)} < 6.0`
+                    );
+                }
+            }
+        }
+        const subtle = getHex(cfg.mode, 'esp-subtle');
+        assert.ok(contrast(subtle, cfg.card) >= cfg.minSubtleCard, `${cfg.mode} subtle vs card contrast too low`);
+        assert.ok(contrast(subtle, cfg.surf2) >= cfg.minSubtleSurf2, `${cfg.mode} subtle vs secondary surface contrast too low`);
+        const tealText = getHex(cfg.mode, 'esp-teal-text');
+        const wellSpec = getRgba(cfg.mode, 'esp-savings-well');
+        const well = blend(wellSpec.rgb, cfg.card, wellSpec.alpha);
+        const wellCr = contrast(tealText, well);
+        assert.ok(wellCr >= 4.5, `${cfg.mode} esp-teal-text vs savings well ${wellCr.toFixed(2)}:1 < 4.5:1`);
+    }
+
+    for (const cls of ['esp-kpi-value', 'esp-tnum', 'esp-num', 'esp-panel-pct', 'esp-seg-btn', 'esp-small-btn', 'esp-usage-card']) {
+        const re = new RegExp(`\\.${cls}\\s*\\{[^}]*font-feature-settings:\\s*"tnum"`);
+        assert.match(css, re, `${cls} must declare font-feature-settings: "tnum"`);
+    }
+}
+
 console.log('All Espial extension logic tests passed.');
