@@ -32,7 +32,7 @@ codex    antigravity   claude     zai / or   deepseek / kimi / custom
 
 ## Design constraints
 
-- **Single compact binary:** Release builds (`opt-level = "s"`, LTO, `codegen-units = 1`, `strip = true`, `panic = "abort"`) produce a ~2.2 MiB stripped CLI, MCP server & daemon binary dynamically linking only `libc.so.6` and `libgcc_s.so.1`, with `#![forbid(unsafe_code)]` enabled at the crate root.
+- **Single compact binary:** Release builds (`opt-level = "s"`, LTO, `codegen-units = 1`, `strip = true`, `panic = "abort"`) produce a ~2.51 MiB stripped CLI, MCP server & daemon binary dynamically linking only `libc.so.6` and `libgcc_s.so.1`, with `#![forbid(unsafe_code)]` enabled at the crate root.
 - **Minimal dependency surface:** Three direct crates in [`Cargo.toml`](../Cargo.toml) (`serde`, `serde_json`, `ureq` with `rustls` TLS backed by `ring`, 53 total packages in `Cargo.lock`). There is no async runtime, no OpenSSL system linkage, no external MCP framework crate, and no external datetime crate—RFC 3339 timestamps are parsed using Howard Hinnant's civil-calendar algorithm in [`src/util.rs`](../src/util.rs).
 - **Event-driven GNOME Shell integration:** The extension reads cached snapshots via `espial --json --cached --all` and watches `~/.config/espial` and `~/.local/share/espial` through `Gio.FileMonitor`, avoiding background Shell timer polling and frame drops.
 

@@ -83,7 +83,7 @@ espial.service (systemd) ──▶ state.lock + std::thread::scope pollers ─�
                                                         GNOME Shell top bar + GTK 4 Preferences
 ```
 
-- **Minimal Rust footprint:** ~2.2 MiB stripped release binary with `#![forbid(unsafe_code)]` and only 3 direct crates (`serde`, `serde_json`, `ureq` with `rustls` + `ring`, 53 packages in `Cargo.lock`) — no async runtime and no OpenSSL system linkage.
+- **Minimal Rust footprint:** ~2.51 MiB stripped release binary with `#![forbid(unsafe_code)]` and only 3 direct crates (`serde`, `serde_json`, `ureq` with `rustls` + `ring`, 53 packages in `Cargo.lock`) — no async runtime and no OpenSSL system linkage.
 - **Lock-safe concurrent polling:** `poll::poll()` coordinates `espial.service` and manual CLI runs under `state.lock` (paired with `config.lock` for config mutations), fans out provider checks via `std::thread::scope`, and accelerates polling (`60s`–`120s`) only for accounts with recent quota movement (`BUSY_FOR_SECS = 900`).
 - **Event-driven Shell UI:** `extension.js` reads cached snapshots via `espial --json --cached --all` and reacts to `Gio.FileMonitor` changes rather than polling; pure display/forecast logic lives in [`logic.js`](gnome-extension/espial@hamza-gouda/logic.js) for direct Node unit testing.
 - **Agent-native MCP server (`espial mcp`):** Zero-dependency read-only stdio JSON-RPC 2.0 server with strict input schemas, bounded framing, rate limiting, and secret/PII redaction ([docs/AGENT_API.md](docs/AGENT_API.md)).
@@ -99,7 +99,7 @@ Espial includes a built-in stdio MCP server (`espial mcp`) so Claude Code, Codex
 espial mcp --print-config
 ```
 
-- **4 read-only tools (`readOnlyHint: true`):** `get_quota`, `recommend_account`, `get_alerts`, and `get_quota_history` (deltas and burn-rate projections from `history.jsonl`).
+- **5 read-only tools (`readOnlyHint: true`):** `get_quota`, `recommend_account`, `get_alerts`, `get_quota_history` (deltas and burn-rate projections from `history.jsonl`), and `get_usage_report` (cached local token usage and API-equivalent cost breakdowns).
 - **2 resources:** `espial://quota/current` and `espial://alerts`.
 - **Hardened by default:** Cache-only unless explicitly launched with `--allow-live` (`>= 30s` cooldown + backoff respected), 64 KiB request cap, 60 calls/min rate limit, strict `additionalProperties: false` schema checks, automatic ANSI/email/bearer/JWT/home-path redaction, and `0600` `mcp-audit.jsonl` logging.
 
@@ -206,7 +206,7 @@ espial mcp [--allow-live] [--live-cooldown 60] [--no-audit] [--print-config]
 ./dev/check.sh
 ```
 
-Runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` (90 unit tests + 3 CLI integration tests + 4 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), Python syntax & reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
+Runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` (107 unit tests + 5 CLI integration tests + 5 stdio MCP integration tests), ES module syntax checks, extension logic unit tests (`node tests/test_logic.mjs`), `glib-compile-schemas --strict --dry-run`, isolated install/uninstall smoke tests (`tests/test_install.sh`), Python syntax & reproducible release packaging tests (`tests/test_release_archive.py`), and `shellcheck`.
 
 See [docs/RELEASE_CHECKS.md](docs/RELEASE_CHECKS.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 
